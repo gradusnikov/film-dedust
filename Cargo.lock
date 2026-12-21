@@ -1044,7 +1044,7 @@ dependencies = [
 
 [[package]]
 name = "film-dedust"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1057,8 +1057,8 @@ dependencies = [
 
 [[package]]
 name = "film-dust"
-version = "0.6.0"
-source = "git+https://github.com/gradusnikov/film-dust.git?tag=v0.6.0#41a4b91fabfc2231c155d0f0cfff06f7e989b3ba"
+version = "0.7.0"
+source = "git+https://github.com/gradusnikov/film-dust.git?tag=v0.7.0#7aba9ff2c3b8eb1ca7ae1298bcef384ef1d38369"
 dependencies = [
  "anyhow",
  "clap",

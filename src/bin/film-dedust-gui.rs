@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use eframe::egui::{self, Color32, ColorImage, Pos2, Rect, RichText, Sense, Stroke, Vec2, vec2};
 use film_dedust::{
     default_model_dir, heal, mask_contrast, negative, samples_to_linear_rgb,
-    write_linear_u16_tiff, write_mask_png, write_positive,
+    write_feedback_png, write_linear_u16_tiff, write_mask_png, write_positive,
 };
 use film_dust::{DustModel, Pack, intensity, runtime, scanner, tiler};
 use std::path::PathBuf;
@@ -35,6 +35,13 @@ enum ZoomMode {
     Fit,
     OneToOne,
     TwoX,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MaskTool {
+    Pan,
+    Add,
+    Erase,
 }
 
 #[derive(Default)]
@@ -66,6 +73,8 @@ struct LoadedScan {
 
 struct DustResult {
     confidence: Arc<Vec<f32>>,
+    base_mask: Arc<Vec<bool>>,
+    user_edit: Vec<i8>, // 0 = untouched, +1 = user-added FN, -1 = user-erased FP
     mask: Arc<Vec<bool>>,
     healed_rgb: Arc<Vec<[f32; 3]>>,
     kept_components: usize,
@@ -79,12 +88,14 @@ enum Event {
     Loaded(LoadedScan),
     Detected(DustResult),
     Rehealed {
+        base_mask: Arc<Vec<bool>>,
         mask: Arc<Vec<bool>>,
         healed_rgb: Arc<Vec<[f32; 3]>>,
         kept_components: usize,
         found_components: usize,
         heal_stats: heal::HealStats,
         heal_secs: f32,
+        preserve_edits: bool,
     },
     Saved(String),
     BatchDone(String),
@@ -112,6 +123,11 @@ struct App {
     split_pos: f32,
     zoom: ZoomMode,
     pan: Vec2,
+
+    mask_tool: MaskTool,
+    brush_radius: f32,
+    last_brush_pos: Option<(f32, f32)>,
+    stroke_dirty: bool,
 
     scan: Option<LoadedScan>,
     dust: Option<DustResult>,
@@ -147,6 +163,10 @@ impl App {
             split_pos: 0.5,
             zoom: ZoomMode::Fit,
             pan: Vec2::ZERO,
+            mask_tool: MaskTool::Pan,
+            brush_radius: 28.0,
+            last_brush_pos: None,
+            stroke_dirty: false,
             scan: None,
             dust: None,
             before_pos: None,
@@ -283,14 +303,16 @@ impl App {
                 thr,
                 use_filter.then_some(mc),
             );
-            let dilated = mask_contrast::dilate_mask(&filtered.mask, w, h, dilate);
+            let dilated = Arc::new(mask_contrast::dilate_mask(&filtered.mask, w, h, dilate));
             let mut healed = (*raw_rgb).clone();
             let heal_stats = heal::heal_rgb(&mut healed, &dilated, w, h);
             let heal_secs = t_heal.elapsed().as_secs_f32();
 
             Ok(Event::Detected(DustResult {
                 confidence: Arc::new(conf),
-                mask: Arc::new(dilated),
+                base_mask: dilated.clone(),
+                user_edit: vec![0i8; w * h],
+                mask: dilated,
                 healed_rgb: Arc::new(healed),
                 kept_components: filtered.kept_components,
                 found_components: filtered.found_components,
@@ -308,6 +330,7 @@ impl App {
         let conf = dust.confidence.clone();
         let luma = scan.luma.clone();
         let raw_rgb = scan.raw_rgb.clone();
+        let user_edit = dust.user_edit.clone();
         let w = scan.w;
         let h = scan.h;
         let sensitivity = self.sensitivity;
@@ -325,18 +348,123 @@ impl App {
                 thr,
                 use_filter.then_some(mc),
             );
-            let dilated = mask_contrast::dilate_mask(&filtered.mask, w, h, dilate);
+            let base_dilated = Arc::new(mask_contrast::dilate_mask(&filtered.mask, w, h, dilate));
+            let effective = Arc::new(combine_mask(&base_dilated, &user_edit));
             let mut healed = (*raw_rgb).clone();
-            let heal_stats = heal::heal_rgb(&mut healed, &dilated, w, h);
+            let heal_stats = heal::heal_rgb(&mut healed, &effective, w, h);
             Ok(Event::Rehealed {
-                mask: Arc::new(dilated),
+                base_mask: base_dilated,
+                mask: effective,
                 healed_rgb: Arc::new(healed),
                 kept_components: filtered.kept_components,
                 found_components: filtered.found_components,
                 heal_stats,
                 heal_secs: t0.elapsed().as_secs_f32(),
+                preserve_edits: true,
             })
         });
+    }
+
+    fn reheal_edited_mask(&mut self) {
+        let (Some(scan), Some(dust)) = (&self.scan, &self.dust) else {
+            return;
+        };
+        let raw_rgb = scan.raw_rgb.clone();
+        let base_mask = dust.base_mask.clone();
+        let effective = dust.mask.clone();
+        let kept = dust.kept_components;
+        let found = dust.found_components;
+        let (w, h) = (scan.w, scan.h);
+        self.start("Re-healing edited mask".into(), move |_| {
+            let t0 = Instant::now();
+            let mut healed = (*raw_rgb).clone();
+            let heal_stats = heal::heal_rgb(&mut healed, &effective, w, h);
+            Ok(Event::Rehealed {
+                base_mask,
+                mask: effective,
+                healed_rgb: Arc::new(healed),
+                kept_components: kept,
+                found_components: found,
+                heal_stats,
+                heal_secs: t0.elapsed().as_secs_f32(),
+                preserve_edits: true,
+            })
+        });
+    }
+
+    fn save_feedback(&mut self, dest: PathBuf) {
+        let (Some(scan), Some(dust)) = (&self.scan, &self.dust) else {
+            return;
+        };
+        let base_mask = dust.base_mask.clone();
+        let user_edit = dust.user_edit.clone();
+        let (w, h) = (scan.w, scan.h);
+        let src_name = scan
+            .path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let model_name = self
+            .model_dir
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let sensitivity = self.sensitivity;
+        let use_filter = self.use_contrast_filter;
+        let dilate = self.dilate;
+
+        self.start(format!("Saving feedback {}", dest.display()), move |_| {
+            let (erased_fp, added_fn) = write_feedback_png(&dest, &base_mask, &user_edit, w, h)?;
+            let meta_path = dest.with_extension("json");
+            let meta = format!(
+                "{{\n  \"source\": \"{src_name}\",\n  \"width\": {w},\n  \"height\": {h},\n  \"model_pack\": \"{model_name}\",\n  \"sensitivity\": {sensitivity:.1},\n  \"contrast_filter\": {use_filter},\n  \"dilation\": {dilate},\n  \"erased_fp_pixels\": {erased_fp},\n  \"added_fn_pixels\": {added_fn},\n  \"legend\": {{\"0\": \"clean\", \"64\": \"ai_dust\", \"128\": \"user_erased_fp\", \"255\": \"user_added_fn\"}}\n}}\n"
+            );
+            std::fs::write(&meta_path, meta)
+                .with_context(|| format!("writing {}", meta_path.display()))?;
+            Ok(Event::Saved(format!(
+                "Saved feedback {} (-{erased_fp} FP px, +{added_fn} FN px)",
+                dest.display()
+            )))
+        });
+    }
+
+    fn paint_stroke(&mut self, from: (f32, f32), to: (f32, f32), edit_val: i8) {
+        let (Some(scan), Some(dust)) = (&self.scan, &mut self.dust) else {
+            return;
+        };
+        let (w, h) = (scan.w, scan.h);
+        let r = self.brush_radius.max(1.0);
+        let r2 = r * r;
+        let dx = to.0 - from.0;
+        let dy = to.1 - from.1;
+        let dist = dx.hypot(dy);
+        let steps = ((dist / (r * 0.35).max(1.0)).ceil() as usize).max(1);
+        let mask_mut = Arc::make_mut(&mut dust.mask);
+
+        for s in 0..=steps {
+            let t = s as f32 / steps as f32;
+            let cx = from.0 + dx * t;
+            let cy = from.1 + dy * t;
+            let x0 = (cx - r).floor().max(0.0) as usize;
+            let x1 = ((cx + r).ceil() as usize).min(w.saturating_sub(1));
+            let y0 = (cy - r).floor().max(0.0) as usize;
+            let y1 = ((cy + r).ceil() as usize).min(h.saturating_sub(1));
+            for y in y0..=y1 {
+                let ddy = y as f32 - cy;
+                let row = y * w;
+                for x in x0..=x1 {
+                    let ddx = x as f32 - cx;
+                    if ddx * ddx + ddy * ddy <= r2 {
+                        let i = row + x;
+                        dust.user_edit[i] = edit_val;
+                        mask_mut[i] = (dust.base_mask[i] || edit_val > 0) && edit_val >= 0;
+                    }
+                }
+            }
+        }
+        self.stroke_dirty = true;
+        self.preview_dirty = true;
     }
 
     fn save_positive(&mut self, dest: PathBuf) {
@@ -567,16 +695,20 @@ impl App {
             ViewMode::Overlay => {
                 let (scan_opt, dust_opt) = (&self.scan, &self.dust);
                 if let (Some(scan), Some(dust)) = (scan_opt, dust_opt) {
-                    let mask_ds = downsample_mask(&dust.mask, scan.w, scan.h, pw, ph);
+                    let ov_ds = downsample_overlay(
+                        &dust.base_mask,
+                        &dust.user_edit,
+                        scan.w,
+                        scan.h,
+                        pw,
+                        ph,
+                    );
                     for (i, &p) in before.iter().enumerate() {
-                        let out = if mask_ds[i] {
-                            [
-                                0.25 * p[0] + 0.75,
-                                0.25 * p[1] + 0.16,
-                                0.25 * p[2] + 0.14,
-                            ]
-                        } else {
-                            p
+                        let out = match ov_ds[i] {
+                            1 => [0.25 * p[0] + 0.75, 0.25 * p[1] + 0.16, 0.25 * p[2] + 0.14], // AI dust (red)
+                            2 => [0.22 * p[0] + 0.18, 0.22 * p[1] + 0.78, 0.22 * p[2] + 0.28], // User-added FN (green)
+                            3 => [0.35 * p[0] + 0.12, 0.35 * p[1] + 0.62, 0.35 * p[2] + 0.72], // User-erased FP (cyan)
+                            _ => p,
                         };
                         push_rgba(&mut pixels, out);
                     }
@@ -627,14 +759,20 @@ impl App {
                 self.refresh_texture(ctx);
             }
             Ok(Event::Rehealed {
+                base_mask,
                 mask,
                 healed_rgb,
                 kept_components,
                 found_components,
                 heal_stats,
                 heal_secs,
+                preserve_edits,
             }) => {
                 if let Some(d) = &mut self.dust {
+                    d.base_mask = base_mask;
+                    if !preserve_edits {
+                        d.user_edit.fill(0);
+                    }
                     d.mask = mask;
                     d.healed_rgb = healed_rgb;
                     d.kept_components = kept_components;
@@ -807,6 +945,79 @@ impl App {
             }
         });
 
+        // --- Mask Brush Tools section (Add missed dust / Erase false positives) ---
+        if self.dust.is_some() {
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(6.0);
+            ui.label(RichText::new("Mask Brush (Add / Erase FP)").strong());
+            ui.add_space(4.0);
+            ui.add_enabled_ui(!busy, |ui| {
+                ui.horizontal(|ui| {
+                    let prev_tool = self.mask_tool;
+                    ui.selectable_value(&mut self.mask_tool, MaskTool::Pan, "Pan (V)");
+                    ui.selectable_value(&mut self.mask_tool, MaskTool::Add, "+ Add (A)");
+                    ui.selectable_value(&mut self.mask_tool, MaskTool::Erase, "− Erase FP (E)");
+                    if self.mask_tool != prev_tool
+                        && self.mask_tool != MaskTool::Pan
+                        && self.view_mode != ViewMode::Overlay
+                    {
+                        self.view_mode = ViewMode::Overlay;
+                        self.preview_dirty = true;
+                    }
+                });
+                ui.add(
+                    egui::Slider::new(&mut self.brush_radius, 4.0..=160.0)
+                        .text("Radius")
+                        .suffix(" px")
+                        .step_by(1.0),
+                )
+                .on_hover_text("Brush radius in scan pixels ([ / ] to adjust, Space+drag to pan).");
+
+                let (added_px, erased_px) = self
+                    .dust
+                    .as_ref()
+                    .map(|d| {
+                        let mut a = 0usize;
+                        let mut e = 0usize;
+                        for &v in &d.user_edit {
+                            if v > 0 {
+                                a += 1;
+                            } else if v < 0 {
+                                e += 1;
+                            }
+                        }
+                        (a, e)
+                    })
+                    .unwrap_or((0, 0));
+
+                if added_px > 0 || erased_px > 0 {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("+{added_px} FN · −{erased_px} FP px"))
+                                .color(ACCENT)
+                                .size(11.5),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Clear edits").clicked() {
+                                if let Some(d) = &mut self.dust {
+                                    d.user_edit.fill(0);
+                                    d.mask = d.base_mask.clone();
+                                }
+                                self.reheal_edited_mask();
+                            }
+                        });
+                    });
+                } else {
+                    ui.label(
+                        RichText::new("Red: AI · Green: added · Cyan: erased FP")
+                            .color(MUTED)
+                            .size(11.0),
+                    );
+                }
+            });
+        }
+
         ui.add_space(10.0);
         ui.separator();
         ui.add_space(6.0);
@@ -899,6 +1110,21 @@ impl App {
                     }
                 });
             });
+            ui.add_space(4.0);
+            ui.add_enabled_ui(self.dust.is_some(), |ui| {
+                if ui
+                    .add_sized([ui.available_width(), 28.0], egui::Button::new("Save training feedback (FP/FN)…"))
+                    .on_hover_text("Exports full-res 8-bit feedback PNG (0=clean, 64=AI, 128=erased FP, 255=added FN) + JSON sidecar for model fine-tuning.")
+                    .clicked()
+                    && let Some(dest) = rfd::FileDialog::new()
+                        .set_title("Save training feedback mask (FP / FN)")
+                        .set_file_name(format!("{default_stem}-feedback.png"))
+                        .add_filter("PNG", &["png"])
+                        .save_file()
+                {
+                    self.save_feedback(dest);
+                }
+            });
         });
     }
 }
@@ -920,11 +1146,34 @@ impl eframe::App for App {
             self.load_file(path);
         }
 
-        // Escape cancels active inference / batch job.
+        // Escape cancels active inference / batch job; V/A/E switch mask brush tools.
         if ctx.input(|i| i.key_pressed(egui::Key::Escape))
             && let Some(w) = &self.work
         {
             w.progress.cancel.store(true, Ordering::Relaxed);
+        }
+        if self.dust.is_some() && self.work.is_none() {
+            ctx.input(|i| {
+                if i.key_pressed(egui::Key::V) {
+                    self.mask_tool = MaskTool::Pan;
+                } else if i.key_pressed(egui::Key::A) {
+                    self.mask_tool = MaskTool::Add;
+                    if self.view_mode != ViewMode::Overlay {
+                        self.view_mode = ViewMode::Overlay;
+                        self.preview_dirty = true;
+                    }
+                } else if i.key_pressed(egui::Key::E) {
+                    self.mask_tool = MaskTool::Erase;
+                    if self.view_mode != ViewMode::Overlay {
+                        self.view_mode = ViewMode::Overlay;
+                        self.preview_dirty = true;
+                    }
+                } else if i.key_pressed(egui::Key::OpenBracket) {
+                    self.brush_radius = (self.brush_radius * 0.8).clamp(4.0, 160.0);
+                } else if i.key_pressed(egui::Key::CloseBracket) {
+                    self.brush_radius = (self.brush_radius * 1.25).clamp(4.0, 160.0);
+                }
+            });
         }
 
         if self.preview_dirty {
@@ -1014,8 +1263,8 @@ impl eframe::App for App {
 
                 ui.add_space(10.0);
                 let avail = ui.available_rect_before_wrap();
-                if let Some(texture) = &self.texture {
-                    let dims = texture.size_vec2();
+                let tex_info = self.texture.as_ref().map(|t| (t.id(), t.size_vec2()));
+                if let Some((tex_id, dims)) = tex_info {
                     let fit_scale = (avail.size() / dims).min_elem();
                     let scale = match self.zoom {
                         ZoomMode::Fit => fit_scale,
@@ -1024,24 +1273,50 @@ impl eframe::App for App {
                     };
                     let drawn = dims * scale;
                     let response = ui.allocate_rect(avail, Sense::click_and_drag());
+                    let img_rect = Rect::from_center_size(avail.center() + self.pan, drawn);
+                    let space_held = ctx.input(|i| i.key_down(egui::Key::Space));
+                    let middle_drag = ctx.input(|i| i.pointer.middle_down());
+                    let painting_tool = self.mask_tool != MaskTool::Pan
+                        && self.dust.is_some()
+                        && self.work.is_none()
+                        && !space_held
+                        && !middle_drag;
 
-                    if self.view_mode == ViewMode::Split && response.dragged() {
+                    if painting_tool {
+                        let primary_down = ctx.input(|i| i.pointer.primary_down());
+                        let scan_dims = self.scan.as_ref().map(|s| (s.w, s.h));
+                        if (response.is_pointer_button_down_on() || (primary_down && response.hovered()))
+                            && let (Some(pos), Some((sw, sh))) = (response.interact_pointer_pos().or(response.hover_pos()), scan_dims)
+                            && img_rect.contains(pos)
+                        {
+                            let sx = ((pos.x - img_rect.left()) / img_rect.width()) * sw as f32;
+                            let sy = ((pos.y - img_rect.top()) / img_rect.height()) * sh as f32;
+                            let from = self.last_brush_pos.unwrap_or((sx, sy));
+                            let edit_val = if self.mask_tool == MaskTool::Add { 1 } else { -1 };
+                            self.paint_stroke(from, (sx, sy), edit_val);
+                            self.last_brush_pos = Some((sx, sy));
+                        } else if !primary_down {
+                            self.last_brush_pos = None;
+                            if self.stroke_dirty {
+                                self.stroke_dirty = false;
+                                self.reheal_edited_mask();
+                            }
+                        }
+                    } else if self.view_mode == ViewMode::Split && response.dragged() {
                         if let Some(pos) = response.interact_pointer_pos() {
-                            let img_left = avail.center().x + self.pan.x - drawn.x * 0.5;
-                            let frac = ((pos.x - img_left) / drawn.x).clamp(0.05, 0.95);
+                            let frac = ((pos.x - img_rect.left()) / img_rect.width()).clamp(0.05, 0.95);
                             if (frac - self.split_pos).abs() > 0.002 {
                                 self.split_pos = frac;
                                 self.preview_dirty = true;
                             }
                         }
-                    } else if response.dragged() && self.zoom != ZoomMode::Fit {
+                    } else if response.dragged() && (self.zoom != ZoomMode::Fit || middle_drag || space_held) {
                         self.pan += response.drag_delta();
                     }
 
-                    let img_rect = Rect::from_center_size(avail.center() + self.pan, drawn);
                     let painter = ui.painter_at(avail);
                     painter.image(
-                        texture.id(),
+                        tex_id,
                         img_rect,
                         Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                         Color32::WHITE,
@@ -1052,6 +1327,18 @@ impl eframe::App for App {
                             [Pos2::new(sx, img_rect.top()), Pos2::new(sx, img_rect.bottom())],
                             Stroke::new(2.0_f32, ACCENT),
                         );
+                    }
+                    if painting_tool
+                        && let (Some(pos), Some(scan)) = (response.hover_pos(), &self.scan)
+                        && img_rect.contains(pos)
+                    {
+                        let screen_r = (self.brush_radius / scan.w as f32) * img_rect.width();
+                        let col = if self.mask_tool == MaskTool::Add {
+                            Color32::from_rgb(90, 240, 120)
+                        } else {
+                            Color32::from_rgb(80, 210, 255)
+                        };
+                        painter.circle_stroke(pos, screen_r.max(2.0), Stroke::new(1.5_f32, col));
                     }
                 } else {
                     let painter = ui.painter();
@@ -1122,28 +1409,52 @@ fn downsample_rgb(src: &[[f32; 3]], sw: usize, sh: usize, dw: usize, dh: usize) 
     out
 }
 
-fn downsample_mask(src: &[bool], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<bool> {
-    if sw == dw && sh == dh {
-        return src.to_vec();
-    }
-    let mut out = vec![false; dw * dh];
+fn combine_mask(base: &[bool], user_edit: &[i8]) -> Vec<bool> {
+    base.iter()
+        .zip(user_edit.iter())
+        .map(|(&b, &e)| (b || e > 0) && e >= 0)
+        .collect()
+}
+
+/// Downsamples the mask + user edits into a 4-state overlay code per preview pixel:
+/// `0` = clean, `1` = AI dust (red), `2` = user-added FN (green), `3` = user-erased FP (cyan).
+fn downsample_overlay(
+    base: &[bool],
+    user_edit: &[i8],
+    sw: usize,
+    sh: usize,
+    dw: usize,
+    dh: usize,
+) -> Vec<u8> {
+    let mut out = vec![0u8; dw * dh];
     for dy in 0..dh {
         let sy0 = dy * sh / dh;
         let sy1 = ((dy + 1) * sh / dh).max(sy0 + 1).min(sh);
         for dx in 0..dw {
             let sx0 = dx * sw / dw;
             let sx1 = ((dx + 1) * sw / dw).max(sx0 + 1).min(sw);
-            let mut hit = false;
-            'outer: for sy in sy0..sy1 {
+            let mut code = 0u8;
+            for sy in sy0..sy1 {
                 let row = sy * sw;
                 for sx in sx0..sx1 {
-                    if src[row + sx] {
-                        hit = true;
-                        break 'outer;
+                    let i = row + sx;
+                    let e = user_edit[i];
+                    if e > 0 {
+                        code = 2;
+                        break;
+                    } else if e < 0 && base[i] {
+                        if code == 0 {
+                            code = 3;
+                        }
+                    } else if e == 0 && base[i] && code != 2 {
+                        code = 1;
                     }
                 }
+                if code == 2 {
+                    break;
+                }
             }
-            out[dy * dw + dx] = hit;
+            out[dy * dw + dx] = code;
         }
     }
     out
