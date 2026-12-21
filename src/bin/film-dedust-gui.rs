@@ -6,10 +6,10 @@
 use anyhow::{Context, Result};
 use eframe::egui::{self, Color32, ColorImage, Pos2, Rect, RichText, Sense, Stroke, Vec2, vec2};
 use film_dedust::{
-    default_model_dir, heal, mask_contrast, negative, samples_to_linear_rgb,
+    default_model_dir, heal, mask_contrast, negative, raw_scan,
     write_feedback_png, write_linear_u16_tiff, write_mask_png, write_positive,
 };
-use film_dust::{DustModel, Pack, intensity, runtime, scanner, tiler};
+use film_dust::{DustModel, Pack, intensity, runtime, tiler};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
@@ -219,26 +219,15 @@ impl App {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
         self.start(format!("Loading {name}"), move |_| {
-            let policy = if assume {
-                scanner::Policy::AssumeLinearNegative
-            } else {
-                scanner::Policy::Contract
-            };
-            let scan = scanner::read(&path, policy)
-                .with_context(|| format!("reading {}", path.display()))?;
-            let w = scan.width as usize;
-            let h = scan.height as usize;
-            let luma = intensity::from_samples(&scan.samples, scan.channels)
-                .context("computing 1-channel intensity")?;
-            let raw_rgb = samples_to_linear_rgb(&scan.samples, scan.channels)?;
+            let scan = raw_scan::read_scan(&path, assume)?;
             Ok(Event::Loaded(LoadedScan {
                 path,
-                w,
-                h,
+                w: scan.width,
+                h: scan.height,
                 channels: scan.channels,
                 samples: Arc::new(scan.samples),
-                luma: Arc::new(luma),
-                raw_rgb: Arc::new(raw_rgb),
+                luma: Arc::new(scan.luma),
+                raw_rgb: Arc::new(scan.raw_rgb),
             }))
         });
     }
@@ -535,16 +524,11 @@ impl App {
         self.start("Batch processing folder".into(), move |progress| {
             let mut files: Vec<PathBuf> = std::fs::read_dir(&in_dir)?
                 .filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| {
-                    p.is_file()
-                        && p.extension()
-                            .and_then(|e| e.to_str())
-                            .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "tif" | "tiff" | "dng"))
-                })
+                .filter(|p| raw_scan::is_supported_scan_file(p))
                 .collect();
             files.sort();
             if files.is_empty() {
-                anyhow::bail!("No .tif / .tiff / .dng scans found in {}", in_dir.display());
+                anyhow::bail!("No supported TIFF / DNG / RAW scans found in {}", in_dir.display());
             }
             std::fs::create_dir_all(&out_dir)?;
             let pack = Pack::open(&model_dir)?;
@@ -563,16 +547,10 @@ impl App {
                         files.len()
                     )));
                 }
-                let policy = if assume {
-                    scanner::Policy::AssumeLinearNegative
-                } else {
-                    scanner::Policy::Contract
-                };
-                let scan = scanner::read(path, policy)?;
-                let (w, h) = (scan.width as usize, scan.height as usize);
-                let luma = intensity::from_samples(&scan.samples, scan.channels)
-                    .context("intensity")?;
-                let mut rgb = samples_to_linear_rgb(&scan.samples, scan.channels)?;
+                let scan = raw_scan::read_scan(path, assume)?;
+                let (w, h) = (scan.width, scan.height);
+                let luma = scan.luma;
+                let mut rgb = scan.raw_rgb;
                 let model_in = match in_ch {
                     3 => intensity::rgb_from_samples(&scan.samples, scan.channels)
                         .context("rgb input")?,
@@ -811,8 +789,8 @@ impl App {
                     .add_sized([ui.available_width() * 0.56, 32.0], egui::Button::new("Open scan…"))
                     .clicked()
                     && let Some(path) = rfd::FileDialog::new()
-                        .set_title("Open 16-bit linear negative scan")
-                        .add_filter("Linear negative scans", &["tif", "tiff", "dng"])
+                        .set_title("Open negative scan (TIFF, DNG, Canon CR2/CR3, Camera RAW)")
+                        .add_filter("Negative scans & RAW", raw_scan::SUPPORTED_EXTENSIONS)
                         .pick_file()
                 {
                     self.load_file(path);
@@ -1354,7 +1332,7 @@ impl eframe::App for App {
                     painter.text(
                         avail.center(),
                         egui::Align2::CENTER_CENTER,
-                        "Drop a 16-bit linear negative scan (TIFF / DNG) here\nor click \"Open scan…\" in the sidebar",
+                        "Drop a negative scan (TIFF / DNG / Canon CR2 / Camera RAW) here\nor click \"Open scan…\" in the sidebar",
                         egui::FontId::proportional(15.0),
                         MUTED,
                     );

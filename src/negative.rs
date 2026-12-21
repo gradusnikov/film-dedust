@@ -50,22 +50,31 @@ pub struct ConversionReport {
     pub dmax: [f32; 3],
 }
 
-/// Detects whether a linear RGB scan is monochrome (R ≈ G ≈ B across the interior).
+/// Detects whether a linear RGB scan is monochrome (R ≈ G ≈ B across the interior,
+/// or a B&W negative under a slightly tinted LED backlight with uniform chromaticity).
 pub fn detect_is_bw(rgb: &[[f32; 3]], w: usize, h: usize, margin: f32) -> bool {
     let mx = ((w as f32) * margin) as usize;
     let my = ((h as f32) * margin) as usize;
     let step_x = ((w - 2 * mx) / 128).max(1);
     let step_y = ((h - 2 * my) / 128).max(1);
     let mut sum_chroma = 0.0f64;
+    let mut sum_rg = 0.0f64;
+    let mut sum_bg = 0.0f64;
+    let mut sum_rg2 = 0.0f64;
+    let mut sum_bg2 = 0.0f64;
     let mut count = 0usize;
     for y in (my..h - my).step_by(step_y) {
         for x in (mx..w - mx).step_by(step_x) {
             let p = rgb[y * w + x];
             let l = ((p[0] + p[1] + p[2]) / 3.0).max(1e-4);
-            let rg = (p[0].max(1e-5) / p[1].max(1e-5)).ln().abs();
-            let bg = (p[2].max(1e-5) / p[1].max(1e-5)).ln().abs();
+            let rg = f64::from((p[0].max(1e-5) / p[1].max(1e-5)).ln());
+            let bg = f64::from((p[2].max(1e-5) / p[1].max(1e-5)).ln());
             if l > 0.005 {
-                sum_chroma += f64::from(rg + bg);
+                sum_chroma += rg.abs() + bg.abs();
+                sum_rg += rg;
+                sum_bg += bg;
+                sum_rg2 += rg * rg;
+                sum_bg2 += bg * bg;
                 count += 1;
             }
         }
@@ -73,7 +82,17 @@ pub fn detect_is_bw(rgb: &[[f32; 3]], w: usize, h: usize, margin: f32) -> bool {
     if count == 0 {
         return true;
     }
-    (sum_chroma / count as f64) < 0.06
+    let n = count as f64;
+    let mean_chroma = sum_chroma / n;
+    if mean_chroma < 0.06 {
+        return true;
+    }
+    // Camera-scanned B&W negatives under a slightly tinted LED backlight have mild uniform
+    // chroma (< 0.28, far below C-41 orange mask) and near-zero chroma variation across pixels.
+    let var_rg = (sum_rg2 / n - (sum_rg / n).powi(2)).max(0.0);
+    let var_bg = (sum_bg2 / n - (sum_bg / n).powi(2)).max(0.0);
+    let std_chroma = var_rg.sqrt() + var_bg.sqrt();
+    mean_chroma < 0.28 && std_chroma < 0.045
 }
 
 /// Converts a linear negative transmission RGB buffer into an sRGB-ready `[0, 1]`

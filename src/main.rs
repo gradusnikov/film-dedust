@@ -4,10 +4,10 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, ValueEnum};
 use film_dedust::{
-    default_model_dir, heal, mask_contrast, negative, samples_to_linear_rgb,
+    default_model_dir, heal, mask_contrast, negative, raw_scan,
     write_linear_u16_tiff, write_mask_png, write_positive, write_side_by_side,
 };
-use film_dust::{DustModel, Pack, intensity, runtime, scanner, tiler};
+use film_dust::{DustModel, Pack, intensity, runtime, tiler};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -25,7 +25,7 @@ enum FilmArg {
     about = "AI film dust removal + negative-to-positive converter in Rust"
 )]
 struct Cli {
-    /// Input 16-bit linear negative scan(s) (TIFF or SilverFast DNG).
+    /// Input negative scan(s) (16-bit linear TIFF, DNG, Canon CR2/CR3, NEF, ARW, RAF, etc.).
     #[arg(required = true)]
     inputs: Vec<PathBuf>,
 
@@ -157,18 +157,11 @@ fn process_one(
     model: Option<&mut DustModel>,
 ) -> Result<()> {
     let t_all = Instant::now();
-    let policy = if cli.assume_linear_negative {
-        scanner::Policy::AssumeLinearNegative
-    } else {
-        scanner::Policy::Contract
-    };
-    let scan = scanner::read(input, policy)
-        .with_context(|| format!("reading linear negative {}", input.display()))?;
-    let w = scan.width as usize;
-    let h = scan.height as usize;
-    let luma = intensity::from_samples(&scan.samples, scan.channels)
-        .context("building 1-channel intensity")?;
-    let mut rgb = samples_to_linear_rgb(&scan.samples, scan.channels)?;
+    let scan = raw_scan::read_scan(input, cli.assume_linear_negative)?;
+    let w = scan.width;
+    let h = scan.height;
+    let luma = scan.luma;
+    let mut rgb = scan.raw_rgb;
 
     let before_rgb = cli.compare_out.is_some().then(|| rgb.clone());
 

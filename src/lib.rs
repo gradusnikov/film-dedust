@@ -2,6 +2,7 @@
 pub mod heal;
 pub mod mask_contrast;
 pub mod negative;
+pub mod raw_scan;
 
 use anyhow::{Context, Result};
 use image::{ImageBuffer, Luma, Rgb};
