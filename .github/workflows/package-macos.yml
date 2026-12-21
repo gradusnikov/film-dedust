@@ -1,0 +1,33 @@
+name: Package macOS arm64
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch the model and ONNX Runtime
+        run: |
+          set -euo pipefail
+          mkdir pack
+          for file in SHA256SUMS dust-model.json model.onnx; do
+            curl -fsSL --retry 3 "https://github.com/gradusnikov/film-dust/releases/download/v0.8.0/$file" -o "pack/$file"
+          done
+          curl -fsSL --retry 3 https://github.com/microsoft/onnxruntime/releases/download/v1.23.2/onnxruntime-osx-arm64-1.23.2.tgz -o ort.tgz
+          echo 'b4d513ab2b26f088c66891dbbc1408166708773d7cc4163de7bdca0e9bbb7856  ort.tgz' | shasum -a 256 -c -
+          tar xzf ort.tgz
+      - name: Build, ad hoc sign and test the extracted application
+        run: ./scripts/package-macos.sh pack onnxruntime-osx-arm64-1.23.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-arm64
+          path: target/film-dedust-v*-macos-arm64.zip
+          if-no-files-found: error
+          compression-level: 0

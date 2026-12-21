@@ -35,7 +35,7 @@ struct Cli {
     out: Option<PathBuf>,
 
     /// Path to a `film-dust` model pack folder (`dust-model.json` + `model.onnx`).
-    /// Defaults to `<exe_dir>/models/r22-dual` or `<exe_dir>/model` when present.
+    /// Defaults to `<exe_dir>/models/r35-balanced-v8` when bundled. Older packs are also supported.
     #[arg(short, long)]
     model: Option<PathBuf>,
 
@@ -110,7 +110,7 @@ fn main() -> Result<()> {
             .model
             .clone()
             .or_else(default_model_dir)
-            .context("--model <PACK_DIR> is required unless a bundled pack exists under <exe_dir>/models/r22-dual or --no-dedust is passed")?;
+            .context("--model <PACK_DIR> is required unless a bundled pack exists under <exe_dir>/models/r35-balanced-v8 or --no-dedust is passed")?;
         let pack = Pack::open(&pack_dir)
             .with_context(|| format!("opening model pack {}", pack_dir.display()))?;
         let rt_cands = runtime::process_candidates(cli.runtime.as_deref());

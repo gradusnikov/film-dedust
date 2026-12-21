@@ -6,8 +6,8 @@
 use anyhow::{Context, Result};
 use eframe::egui::{self, Color32, ColorImage, Pos2, Rect, RichText, Sense, Stroke, Vec2, vec2};
 use film_dedust::{
-    default_model_dir, heal, mask_contrast, negative, raw_scan,
-    write_feedback_png, write_linear_u16_tiff, write_mask_png, write_positive,
+    default_model_dir, feedback, heal, mask_contrast, negative, raw_scan, write_linear_u16_tiff,
+    write_mask_png, write_positive,
 };
 use film_dust::{DustModel, Pack, intensity, runtime, tiler};
 use std::path::PathBuf;
@@ -73,6 +73,8 @@ struct LoadedScan {
 }
 
 struct DustResult {
+    detection: feedback::Detection,
+    counts: feedback::Counts,
     confidence: Arc<Vec<f32>>,
     base_mask: Arc<Vec<bool>>,
     user_edit: Vec<i8>, // 0 = untouched, +1 = user-added FN, -1 = user-erased FP
@@ -96,7 +98,7 @@ enum Event {
         found_components: usize,
         heal_stats: heal::HealStats,
         heal_secs: f32,
-        preserve_edits: bool,
+        detection: feedback::Detection,
     },
     Saved(String),
     BatchDone(String),
@@ -256,6 +258,13 @@ impl App {
             let t_inf = Instant::now();
             let pack = Pack::open(&model_dir)
                 .with_context(|| format!("opening model pack {}", model_dir.display()))?;
+            let detection = feedback::Detection {
+                model_pack: pack.contract.id.clone(),
+                manifest_sha256: pack.digest.clone(),
+                sensitivity,
+                contrast_filter: use_filter,
+                dilation: dilate,
+            };
             let rt_cands = runtime::process_candidates(None);
             let mut model =
                 DustModel::load(pack, &rt_cands, None).context("loading ONNX Runtime & model")?;
@@ -301,6 +310,8 @@ impl App {
             let heal_secs = t_heal.elapsed().as_secs_f32();
 
             Ok(Event::Detected(DustResult {
+                detection,
+                counts: feedback::Counts::default(),
                 confidence: Arc::new(conf),
                 base_mask: dilated.clone(),
                 user_edit: vec![0i8; w * h],
@@ -329,6 +340,12 @@ impl App {
         let use_filter = self.use_contrast_filter;
         let dilate = self.dilate;
 
+        let detection = feedback::Detection {
+            sensitivity,
+            contrast_filter: use_filter,
+            dilation: dilate,
+            ..dust.detection.clone()
+        };
         self.start("Re-filtering & healing".into(), move |_| {
             let t0 = Instant::now();
             let (thr, mc) = mask_contrast::operating_point(sensitivity);
@@ -352,7 +369,7 @@ impl App {
                 found_components: filtered.found_components,
                 heal_stats,
                 heal_secs: t0.elapsed().as_secs_f32(),
-                preserve_edits: true,
+                detection,
             })
         });
     }
@@ -364,6 +381,7 @@ impl App {
         let raw_rgb = scan.raw_rgb.clone();
         let base_mask = dust.base_mask.clone();
         let effective = dust.mask.clone();
+        let detection = dust.detection.clone();
         let kept = dust.kept_components;
         let found = dust.found_components;
         let (w, h) = (scan.w, scan.h);
@@ -379,7 +397,7 @@ impl App {
                 found_components: found,
                 heal_stats,
                 heal_secs: t0.elapsed().as_secs_f32(),
-                preserve_edits: true,
+                detection,
             })
         });
     }
@@ -391,32 +409,13 @@ impl App {
         let base_mask = dust.base_mask.clone();
         let user_edit = dust.user_edit.clone();
         let (w, h) = (scan.w, scan.h);
-        let src_name = scan
-            .path
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let model_name = self
-            .model_dir
-            .as_ref()
-            .and_then(|p| p.file_name())
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let sensitivity = self.sensitivity;
-        let use_filter = self.use_contrast_filter;
-        let dilate = self.dilate;
-
+        let source = scan.path.clone();
+        let detection = dust.detection.clone();
         self.start(format!("Saving feedback {}", dest.display()), move |_| {
-            let (erased_fp, added_fn) = write_feedback_png(&dest, &base_mask, &user_edit, w, h)?;
-            let meta_path = dest.with_extension("json");
-            let meta = format!(
-                "{{\n  \"source\": \"{src_name}\",\n  \"width\": {w},\n  \"height\": {h},\n  \"model_pack\": \"{model_name}\",\n  \"sensitivity\": {sensitivity:.1},\n  \"contrast_filter\": {use_filter},\n  \"dilation\": {dilate},\n  \"erased_fp_pixels\": {erased_fp},\n  \"added_fn_pixels\": {added_fn},\n  \"legend\": {{\"0\": \"clean\", \"64\": \"ai_dust\", \"128\": \"user_erased_fp\", \"255\": \"user_added_fn\"}}\n}}\n"
-            );
-            std::fs::write(&meta_path, meta)
-                .with_context(|| format!("writing {}", meta_path.display()))?;
+            let counts = feedback::save(&dest, &source, &detection, &base_mask, &user_edit, w, h)?;
             Ok(Event::Saved(format!(
-                "Saved feedback {} (-{erased_fp} FP px, +{added_fn} FN px)",
-                dest.display()
+                "Saved original mask, corrected mask and strokes to {} (−{} FP px, +{} FN px)",
+                dest.display(), counts.erased, counts.added
             )))
         });
     }
@@ -449,8 +448,9 @@ impl App {
                     let ddx = x as f32 - cx;
                     if ddx * ddx + ddy * ddy <= r2 {
                         let i = row + x;
+                        dust.counts.update(dust.base_mask[i], dust.user_edit[i], edit_val);
                         dust.user_edit[i] = edit_val;
-                        mask_mut[i] = (dust.base_mask[i] || edit_val > 0) && edit_val >= 0;
+                        mask_mut[i] = feedback::corrected(dust.base_mask[i], edit_val);
                     }
                 }
             }
@@ -752,13 +752,14 @@ impl App {
                 found_components,
                 heal_stats,
                 heal_secs,
-                preserve_edits,
+                detection,
             }) => {
                 if let Some(d) = &mut self.dust {
-                    d.base_mask = base_mask;
-                    if !preserve_edits {
-                        d.user_edit.fill(0);
+                    if !Arc::ptr_eq(&d.base_mask, &base_mask) {
+                        d.counts = feedback::Counts::from_mask(&base_mask, &d.user_edit);
                     }
+                    d.detection = detection;
+                    d.base_mask = base_mask;
                     d.mask = mask;
                     d.healed_rgb = healed_rgb;
                     d.kept_components = kept_components;
@@ -960,24 +961,9 @@ impl App {
                 )
                 .on_hover_text("Brush radius in scan pixels ([ / ] to adjust, Space+drag to pan).");
 
-                let (added_px, erased_px) = self
-                    .dust
-                    .as_ref()
-                    .map(|d| {
-                        let mut a = 0usize;
-                        let mut e = 0usize;
-                        for &v in &d.user_edit {
-                            if v > 0 {
-                                a += 1;
-                            } else if v < 0 {
-                                e += 1;
-                            }
-                        }
-                        (a, e)
-                    })
-                    .unwrap_or((0, 0));
-
-                if added_px > 0 || erased_px > 0 {
+                let counts = self.dust.as_ref().map(|d| d.counts).unwrap_or_default();
+                if counts.brushed > 0 {
+                    let (added_px, erased_px) = (counts.added, counts.erased);
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(format!("+{added_px} FN · −{erased_px} FP px"))
@@ -988,6 +974,7 @@ impl App {
                             if ui.small_button("Clear edits").clicked() {
                                 if let Some(d) = &mut self.dust {
                                     d.user_edit.fill(0);
+                                    d.counts = feedback::Counts::default();
                                     d.mask = d.base_mask.clone();
                                 }
                                 self.reheal_edited_mask();
@@ -1147,7 +1134,7 @@ impl App {
             ui.add_enabled_ui(self.dust.is_some(), |ui| {
                 if ui
                     .add_sized([ui.available_width(), 28.0], egui::Button::new("Save training feedback (FP/FN)…"))
-                    .on_hover_text("Exports full-res 8-bit feedback PNG (0=clean, 64=AI, 128=erased FP, 255=added FN) + JSON sidecar for model fine-tuning.")
+                    .on_hover_text("Saves a full-resolution RGB PNG and JSON. Red holds the original AI mask, green the corrected mask, and blue the last brush action.")
                     .clicked()
                     && let Some(dest) = rfd::FileDialog::new()
                         .set_title("Save training feedback mask (FP / FN)")
@@ -1494,7 +1481,7 @@ fn downsample_rgb(src: &[[f32; 3]], sw: usize, sh: usize, dw: usize, dh: usize) 
 fn combine_mask(base: &[bool], user_edit: &[i8]) -> Vec<bool> {
     base.iter()
         .zip(user_edit.iter())
-        .map(|(&b, &e)| (b || e > 0) && e >= 0)
+        .map(|(&b, &e)| feedback::corrected(b, e))
         .collect()
 }
 

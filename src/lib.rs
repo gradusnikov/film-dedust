@@ -1,4 +1,5 @@
 //! Shared library for `film-dedust` CLI and `film-dedust-gui`.
+pub mod feedback;
 pub mod heal;
 pub mod mask_contrast;
 pub mod negative;
@@ -8,13 +9,14 @@ use anyhow::{Context, Result};
 use image::{ImageBuffer, Luma, Rgb};
 use std::path::{Path, PathBuf};
 
-/// Discovers a bundled `film-dust` model pack beside the running executable
-/// (`<exe_dir>/models/r26-dual-v7`, `models/r24-scratch-clump`, `models/r22-dual`,
-/// `model`, or `pack`).
+/// Prefer the bundled r35 pack and fall back to older installations.
 pub fn default_model_dir() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let dir = exe.parent()?;
+    bundled_model_dir(std::env::current_exe().ok()?.parent()?)
+}
+
+fn bundled_model_dir(dir: &Path) -> Option<PathBuf> {
     for rel in [
+        "models/r35-balanced-v8",
         "models/r26-dual-v7",
         "models/r24-scratch-clump",
         "models/r22-dual",
@@ -136,40 +138,6 @@ pub fn write_mask_png(path: &Path, mask: &[bool], w: usize, h: usize) -> Result<
     Ok(())
 }
 
-/// Writes an 8-bit full-resolution human-in-the-loop training feedback PNG:
-/// - `0`: untouched background (clean)
-/// - `64`: AI-detected dust kept by user
-/// - `128`: user-erased false positive (hard negative for fine-tuning)
-/// - `255`: user-added missed defect (hard positive for fine-tuning)
-pub fn write_feedback_png(
-    path: &Path,
-    base_mask: &[bool],
-    user_edit: &[i8],
-    w: usize,
-    h: usize,
-) -> Result<(usize, usize)> {
-    let mut img = ImageBuffer::<Luma<u8>, Vec<u8>>::new(w as u32, h as u32);
-    let mut erased_fp = 0usize;
-    let mut added_fn = 0usize;
-    for (i, dst) in img.as_mut().iter_mut().enumerate() {
-        let e = user_edit[i];
-        *dst = if e < 0 {
-            erased_fp += 1;
-            128
-        } else if e > 0 {
-            added_fn += 1;
-            255
-        } else if base_mask[i] {
-            64
-        } else {
-            0
-        };
-    }
-    img.save(path)
-        .with_context(|| format!("writing feedback mask {}", path.display()))?;
-    Ok((erased_fp, added_fn))
-}
-
 pub fn write_side_by_side(
     path: &Path,
     left: &[[f32; 3]],
@@ -212,4 +180,22 @@ pub fn write_side_by_side(
     let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut f, jpeg_q);
     enc.encode_image(&out)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefer_v8_and_keep_v7_as_fallback() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        assert_eq!(bundled_model_dir(dir), None);
+        for pack in ["r26-dual-v7", "r35-balanced-v8"] {
+            let path = dir.join("models").join(pack);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("dust-model.json"), "{}").unwrap();
+            assert_eq!(bundled_model_dir(dir), Some(path));
+        }
+    }
 }

@@ -2,7 +2,7 @@
 # Run from the project root on Apple Silicon. See README.md for inputs.
 set -euo pipefail
 
-model=${1:?Supply the r26-dual-v7 model directory}
+model=${1:?Supply the r35-balanced-v8 model directory}
 ort=${2:?Supply the extracted ONNX Runtime 1.23.2 macOS arm64 directory}
 [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]]
 [[ $(cat "$ort/VERSION_NUMBER") == 1.23.2 ]]
@@ -17,12 +17,16 @@ app="$root/film-dedust.app"
 bin="$app/Contents/MacOS"
 resources="$app/Contents/Resources"
 frameworks="$app/Contents/Frameworks"
-pack="$resources/models/r26-dual-v7"
+pack="$resources/models/r35-balanced-v8"
 mkdir -p "$bin" "$frameworks" "$pack" "$resources/notices"
 cp "$target/release/"{film-dedust,film-dedust-gui} "$bin/"
 cp -L "$ort/lib/libonnxruntime.dylib" "$frameworks/"
 cp -X "$model/"{dust-model.json,model.onnx,SHA256SUMS} "$pack/"
-(cd "$pack" && shasum -a 256 -c SHA256SUMS)
+(cd "$pack" && shasum -a 256 -c SHA256SUMS && shasum -a 256 -c <<'CHECKSUMS'
+0af578d4500e38d3dd05c85298a27875ebeb0cd2d5bead349a00d4c85049a190  dust-model.json
+cc800dc64b43312a8f31e89368c708805136e2b28443da5add10ab5d4a4581d2  model.onnx
+CHECKSUMS
+)
 # Both binaries look up models relative to current_exe(). On macOS that
 # preserves a CLI symlink's location, so launch the in-bundle path directly.
 ln -s ../Resources/models "$bin/models"
