@@ -125,10 +125,152 @@ pub fn filter_detections(
         }
     }
 
+    fill_dark_enclosed_holes(&mut mask, intensity, w, h);
+
     FilteredMask {
         mask,
         found_components,
         kept_components,
+    }
+}
+
+/// Fills enclosed cavities inside kept dust rims (e.g. hollow "donut" cores of large
+/// 40–150 px lint clumps) while refusing to fill clean film enclosed by a curved hair loop.
+///
+/// - Tiny enclosed cavities (≤ 64 px) are filled unconditionally.
+/// - Larger enclosed cavities (65..=8000 px) are filled only when their median negative
+///   intensity is significantly darker than the clean exterior around the cavity
+///   (`hole_med < exterior_med * 0.85`), confirming opaque/semi-opaque dust rather than clean film.
+fn fill_dark_enclosed_holes(mask: &mut [bool], intensity: &[f32], w: usize, h: usize) {
+    if w < 3 || h < 3 {
+        return;
+    }
+    let n = w * h;
+    let mut exterior = vec![false; n];
+    let mut queue = VecDeque::new();
+
+    for x in 0..w {
+        for y in [0, h - 1] {
+            let i = y * w + x;
+            if !mask[i] && !exterior[i] {
+                exterior[i] = true;
+                queue.push_back(i);
+            }
+        }
+    }
+    for y in 1..h - 1 {
+        for x in [0, w - 1] {
+            let i = y * w + x;
+            if !mask[i] && !exterior[i] {
+                exterior[i] = true;
+                queue.push_back(i);
+            }
+        }
+    }
+
+    while let Some(i) = queue.pop_front() {
+        let x = i % w;
+        let y = i / w;
+        if x > 0 && !mask[i - 1] && !exterior[i - 1] {
+            exterior[i - 1] = true;
+            queue.push_back(i - 1);
+        }
+        if x + 1 < w && !mask[i + 1] && !exterior[i + 1] {
+            exterior[i + 1] = true;
+            queue.push_back(i + 1);
+        }
+        if y > 0 && !mask[i - w] && !exterior[i - w] {
+            exterior[i - w] = true;
+            queue.push_back(i - w);
+        }
+        if y + 1 < h && !mask[i + w] && !exterior[i + w] {
+            exterior[i + w] = true;
+            queue.push_back(i + w);
+        }
+    }
+
+    let mut seen = vec![false; n];
+    let mut stack = Vec::new();
+    let mut hole = Vec::new();
+    let mut vals = Vec::new();
+    let mut ext_vals = Vec::new();
+
+    for start in 0..n {
+        if mask[start] || exterior[start] || seen[start] {
+            continue;
+        }
+        seen[start] = true;
+        stack.push(start);
+        hole.clear();
+        let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0usize, 0usize);
+
+        while let Some(i) = stack.pop() {
+            hole.push(i);
+            let x = i % w;
+            let y = i / w;
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x + 1);
+            y1 = y1.max(y + 1);
+            if x > 0 && !mask[i - 1] && !exterior[i - 1] && !seen[i - 1] {
+                seen[i - 1] = true;
+                stack.push(i - 1);
+            }
+            if x + 1 < w && !mask[i + 1] && !exterior[i + 1] && !seen[i + 1] {
+                seen[i + 1] = true;
+                stack.push(i + 1);
+            }
+            if y > 0 && !mask[i - w] && !exterior[i - w] && !seen[i - w] {
+                seen[i - w] = true;
+                stack.push(i - w);
+            }
+            if y + 1 < h && !mask[i + w] && !exterior[i + w] && !seen[i + w] {
+                seen[i + w] = true;
+                stack.push(i + w);
+            }
+        }
+
+        if hole.len() > 8000 {
+            continue;
+        }
+        let should_fill = if hole.len() <= 64 {
+            true
+        } else {
+            vals.clear();
+            vals.extend(hole.iter().map(|&i| intensity[i]));
+            let h_mid = vals.len() / 2;
+            let hole_med = *vals.select_nth_unstable_by(h_mid, f32::total_cmp).1;
+
+            // Sample exterior clean pixels in a ring around the hole's bounding box.
+            let pad = 24usize;
+            let rx0 = x0.saturating_sub(pad);
+            let ry0 = y0.saturating_sub(pad);
+            let rx1 = (x1 + pad).min(w);
+            let ry1 = (y1 + pad).min(h);
+            ext_vals.clear();
+            for y in (ry0..ry1).step_by(2) {
+                let row = y * w;
+                for x in (rx0..rx1).step_by(2) {
+                    let i = row + x;
+                    if exterior[i] {
+                        ext_vals.push(intensity[i]);
+                    }
+                }
+            }
+            if ext_vals.len() >= 16 {
+                let e_mid = ext_vals.len() / 2;
+                let ext_med = *ext_vals.select_nth_unstable_by(e_mid, f32::total_cmp).1;
+                hole_med < ext_med * 0.85
+            } else {
+                false
+            }
+        };
+
+        if should_fill {
+            for &i in &hole {
+                mask[i] = true;
+            }
+        }
     }
 }
 
@@ -359,4 +501,44 @@ fn sparse_contrast(bg_src: &[f32], sample_src: &[f32], w: usize, h: usize, at: &
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fills_dark_donut_core_but_preserves_clean_hair_loop() {
+        let (w, h) = (120usize, 120usize);
+        let mut intensity = vec![0.40f32; w * h];
+        let mut mask = vec![false; w * h];
+
+        // 1. Dark dust donut centered at (35, 60): radius 12..16 masked rim, dark interior (0.05)
+        for y in 0..h {
+            for x in 0..w {
+                let r = ((x as f32 - 35.0).powi(2) + (y as f32 - 60.0).powi(2)).sqrt();
+                if r <= 16.0 {
+                    intensity[y * w + x] = 0.05;
+                }
+                if (12.0..=16.0).contains(&r) {
+                    mask[y * w + x] = true;
+                }
+            }
+        }
+
+        // 2. Clean hair loop centered at (85, 60): radius 12..15 masked rim, CLEAN interior (0.40)
+        for y in 0..h {
+            for x in 0..w {
+                let r = ((x as f32 - 85.0).powi(2) + (y as f32 - 60.0).powi(2)).sqrt();
+                if (12.0..=15.0).contains(&r) {
+                    intensity[y * w + x] = 0.05;
+                    mask[y * w + x] = true;
+                }
+            }
+        }
+
+        fill_dark_enclosed_holes(&mut mask, &intensity, w, h);
+        assert!(mask[60 * w + 35], "dark donut core should be filled");
+        assert!(!mask[60 * w + 85], "clean film inside hair loop must stay unmasked");
+    }
 }
