@@ -12,7 +12,10 @@ Standalone Rust CLI and desktop GUI for **AI film dust removal** and **physicall
 
 ## Download
 
-Self-contained prebuilt archives (including `film-dedust-gui`, `film-dedust`, ONNX Runtime, and the bundled `film-dust v7 / r26-dual-v7` model pack) are available on the [GitHub Releases](https://github.com/gradusnikov/film-dedust/releases) page for **Windows (`x86_64`)** and **Linux (`x86_64`)**. Extract and launch `film-dedust-gui` — the bundled model and ONNX Runtime are discovered automatically.
+Get the archive for your platform from [GitHub Releases](https://github.com/gradusnikov/film-dedust/releases). Each includes the GUI, CLI, ONNX Runtime and the `r26-dual-v7` model.
+
+- **Windows and Linux (x86_64)** — Extract the archive and launch `film-dedust-gui`.
+- **macOS 13.4 or later (Apple Silicon)** — Unzip and open `film-dedust.app`. You can move the app to Applications on its own. For the CLI, run `./film-dedust --help` in the extracted folder while the app is there, or use `/Applications/film-dedust.app/Contents/MacOS/film-dedust --help` after moving it.
 
 ## Build from source
 
@@ -22,10 +25,22 @@ cargo build --release --bins
 
 This builds both `target/release/film-dedust` (CLI) and `target/release/film-dedust-gui` (desktop GUI).
 
+### Package for macOS
+
+On Apple Silicon, pass the [v0.7.0 model pack](https://github.com/gradusnikov/film-dust/releases/tag/v0.7.0) directory (including `SHA256SUMS`) and the extracted [ONNX Runtime 1.23.2](https://github.com/microsoft/onnxruntime/releases/tag/v1.23.2) directory to the packaging script.
+
+```sh
+./scripts/package-macos.sh /path/to/r26-dual-v7 /path/to/onnxruntime-osx-arm64-1.23.2
+```
+
+The script writes a verified ZIP to `target/`. It signs locally by default. For distribution, set `SIGN_IDENTITY` to a Developer ID Application identity and `NOTARY_PROFILE` to a saved `notarytool` keychain profile. Only the latter enables submission to Apple.
+
+The archive includes [Rawler](https://github.com/dnglab/dnglab) source under LGPL-2.1. To rebuild with a modified copy, extract the source, add a local `rawler` path override under `[patch.crates-io]` in `Cargo.toml`, and run `cargo build --release --bins` before repackaging.
+
 ## Desktop GUI
 
 ```sh
-# Launch GUI (auto-discovers bundled models/r22-dual and onnxruntime beside the binary)
+# Launch GUI (auto-discovers bundled models/r26-dual-v7 and ONNX Runtime)
 ./target/release/film-dedust-gui
 
 # Or launch with a scan pre-loaded
@@ -37,7 +52,7 @@ This builds both `target/release/film-dedust` (CLI) and `target/release/film-ded
 ```sh
 # Convert + AI de-dust a single 16-bit linear scan (writes positive JPEG + before/after comparison)
 ./target/release/film-dedust \
-  --model ~/film-dust-work/packs/r22-dual \
+  --model ~/film-dust-work/packs/r26-dual-v7 \
   --runtime ~/film-dust-work/ort/libonnxruntime.so \
   --assume-linear-negative \
   --compare-out compare.jpg \
@@ -46,7 +61,7 @@ This builds both `target/release/film-dedust` (CLI) and `target/release/film-ded
 
 # Batch convert a folder of scans
 ./target/release/film-dedust \
-  --model ~/film-dust-work/packs/r22-dual \
+  --model ~/film-dust-work/packs/r26-dual-v7 \
   --runtime ~/film-dust-work/ort/libonnxruntime.so \
   --assume-linear-negative \
   --out positives/ \
@@ -54,7 +69,7 @@ This builds both `target/release/film-dedust` (CLI) and `target/release/film-ded
 
 # De-dust only (write healed 16-bit linear negative TIFF for external converters)
 ./target/release/film-dedust \
-  --model ~/film-dust-work/packs/r22-dual \
+  --model ~/film-dust-work/packs/r26-dual-v7 \
   --runtime ~/film-dust-work/ort/libonnxruntime.so \
   --assume-linear-negative \
   --no-invert \
