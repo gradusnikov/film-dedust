@@ -42,6 +42,7 @@ enum MaskTool {
     Pan,
     Add,
     Erase,
+    PickBase,
 }
 
 #[derive(Default)]
@@ -118,6 +119,7 @@ struct App {
     film_mode: negative::FilmMode,
     exposure: f32,
     contrast: f32,
+    picked_base: Option<[f32; 3]>,
 
     view_mode: ViewMode,
     split_pos: f32,
@@ -159,6 +161,7 @@ impl App {
             film_mode: negative::FilmMode::Auto,
             exposure: 0.0,
             contrast: 1.0,
+            picked_base: None,
             view_mode: ViewMode::After,
             split_pos: 0.5,
             zoom: ZoomMode::Fit,
@@ -601,6 +604,7 @@ impl App {
             film: self.film_mode,
             exposure: self.exposure,
             contrast: self.contrast,
+            film_base: self.picked_base,
             ..Default::default()
         }
     }
@@ -716,6 +720,10 @@ impl App {
                 );
                 self.scan = Some(scan);
                 self.dust = None;
+                self.picked_base = None;
+                if self.mask_tool == MaskTool::PickBase {
+                    self.mask_tool = MaskTool::Pan;
+                }
                 self.zoom = ZoomMode::Fit;
                 self.pan = Vec2::ZERO;
                 self.rebuild_converted_buffers();
@@ -1020,7 +1028,7 @@ impl App {
             });
             conv_changed |= ui
                 .add(
-                    egui::Slider::new(&mut self.exposure, -2.0..=2.0)
+                    egui::Slider::new(&mut self.exposure, -3.0..=4.0)
                         .text("Exposure")
                         .suffix(" EV"),
                 )
@@ -1028,6 +1036,53 @@ impl App {
             conv_changed |= ui
                 .add(egui::Slider::new(&mut self.contrast, 0.5..=1.8).text("Contrast"))
                 .changed();
+
+            ui.add_space(6.0);
+            ui.add_enabled_ui(!busy && self.scan.is_some(), |ui| {
+                ui.horizontal(|ui| {
+                    let picking = self.mask_tool == MaskTool::PickBase;
+                    let btn = if picking {
+                        egui::Button::new(RichText::new("Click film border…").color(Color32::BLACK).strong())
+                            .fill(ACCENT)
+                    } else {
+                        egui::Button::new("Pick film base (B)")
+                    };
+                    if ui
+                        .add_sized([ui.available_width() * 0.68, 26.0], btn)
+                        .on_hover_text("Click the clear film rebate/border on the scan to set the exact film base / orange mask.")
+                        .clicked()
+                    {
+                        self.mask_tool = if picking { MaskTool::Pan } else { MaskTool::PickBase };
+                    }
+                    if ui
+                        .add_enabled(self.picked_base.is_some(), egui::Button::new("Reset"))
+                        .on_hover_text("Return to automatic film-base estimation.")
+                        .clicked()
+                    {
+                        self.picked_base = None;
+                        if self.mask_tool == MaskTool::PickBase {
+                            self.mask_tool = MaskTool::Pan;
+                        }
+                        conv_changed = true;
+                    }
+                });
+                if let Some(b) = self.picked_base {
+                    ui.horizontal(|ui| {
+                        let sw = Color32::from_rgb(
+                            (b[0].clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0) as u8,
+                            (b[1].clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0) as u8,
+                            (b[2].clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0) as u8,
+                        );
+                        let (r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                        ui.painter().rect_filled(r, 2.0, sw);
+                        ui.label(
+                            RichText::new(format!("Base [{:.3}, {:.3}, {:.3}]", b[0], b[1], b[2]))
+                                .color(MUTED)
+                                .size(11.0),
+                        );
+                    });
+                }
+            });
         });
         if conv_changed && self.scan.is_some() {
             self.rebuild_converted_buffers();
@@ -1124,31 +1179,39 @@ impl eframe::App for App {
             self.load_file(path);
         }
 
-        // Escape cancels active inference / batch job; V/A/E switch mask brush tools.
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape))
-            && let Some(w) = &self.work
-        {
-            w.progress.cancel.store(true, Ordering::Relaxed);
+        // Escape cancels active inference / batch job (or exits PickBase); V/A/E/B switch tools.
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if let Some(w) = &self.work {
+                w.progress.cancel.store(true, Ordering::Relaxed);
+            } else if self.mask_tool == MaskTool::PickBase {
+                self.mask_tool = MaskTool::Pan;
+            }
         }
-        if self.dust.is_some() && self.work.is_none() {
+        if self.scan.is_some() && self.work.is_none() {
             ctx.input(|i| {
-                if i.key_pressed(egui::Key::V) {
+                if i.key_pressed(egui::Key::B) {
+                    self.mask_tool = if self.mask_tool == MaskTool::PickBase {
+                        MaskTool::Pan
+                    } else {
+                        MaskTool::PickBase
+                    };
+                } else if i.key_pressed(egui::Key::V) {
                     self.mask_tool = MaskTool::Pan;
-                } else if i.key_pressed(egui::Key::A) {
+                } else if self.dust.is_some() && i.key_pressed(egui::Key::A) {
                     self.mask_tool = MaskTool::Add;
                     if self.view_mode != ViewMode::Overlay {
                         self.view_mode = ViewMode::Overlay;
                         self.preview_dirty = true;
                     }
-                } else if i.key_pressed(egui::Key::E) {
+                } else if self.dust.is_some() && i.key_pressed(egui::Key::E) {
                     self.mask_tool = MaskTool::Erase;
                     if self.view_mode != ViewMode::Overlay {
                         self.view_mode = ViewMode::Overlay;
                         self.preview_dirty = true;
                     }
-                } else if i.key_pressed(egui::Key::OpenBracket) {
+                } else if self.dust.is_some() && i.key_pressed(egui::Key::OpenBracket) {
                     self.brush_radius = (self.brush_radius * 0.8).clamp(4.0, 160.0);
-                } else if i.key_pressed(egui::Key::CloseBracket) {
+                } else if self.dust.is_some() && i.key_pressed(egui::Key::CloseBracket) {
                     self.brush_radius = (self.brush_radius * 1.25).clamp(4.0, 160.0);
                 }
             });
@@ -1254,13 +1317,39 @@ impl eframe::App for App {
                     let img_rect = Rect::from_center_size(avail.center() + self.pan, drawn);
                     let space_held = ctx.input(|i| i.key_down(egui::Key::Space));
                     let middle_drag = ctx.input(|i| i.pointer.middle_down());
-                    let painting_tool = self.mask_tool != MaskTool::Pan
+                    let picking_base = self.mask_tool == MaskTool::PickBase
+                        && self.scan.is_some()
+                        && self.work.is_none()
+                        && !space_held
+                        && !middle_drag;
+                    let painting_tool = matches!(self.mask_tool, MaskTool::Add | MaskTool::Erase)
                         && self.dust.is_some()
                         && self.work.is_none()
                         && !space_held
                         && !middle_drag;
 
-                    if painting_tool {
+                    if picking_base {
+                        if response.clicked()
+                            && let Some(pos) = response.interact_pointer_pos()
+                            && img_rect.contains(pos)
+                            && let Some(scan) = &self.scan
+                        {
+                            let sx = (((pos.x - img_rect.left()) / img_rect.width()) * scan.w as f32)
+                                .round()
+                                .clamp(0.0, (scan.w - 1) as f32) as usize;
+                            let sy = (((pos.y - img_rect.top()) / img_rect.height()) * scan.h as f32)
+                                .round()
+                                .clamp(0.0, (scan.h - 1) as f32) as usize;
+                            let sampled = negative::sample_film_base(&scan.raw_rgb, scan.w, scan.h, sx, sy, 5);
+                            self.picked_base = Some(sampled);
+                            self.mask_tool = MaskTool::Pan;
+                            self.status = format!(
+                                "Picked film base at ({sx}, {sy}): [{:.3}, {:.3}, {:.3}]",
+                                sampled[0], sampled[1], sampled[2]
+                            );
+                            self.rebuild_converted_buffers();
+                        }
+                    } else if painting_tool {
                         let primary_down = ctx.input(|i| i.pointer.primary_down());
                         let scan_dims = self.scan.as_ref().map(|s| (s.w, s.h));
                         if (response.is_pointer_button_down_on() || (primary_down && response.hovered()))
@@ -1306,7 +1395,22 @@ impl eframe::App for App {
                             Stroke::new(2.0_f32, ACCENT),
                         );
                     }
-                    if painting_tool
+                    if picking_base
+                        && let Some(pos) = response.hover_pos()
+                        && img_rect.contains(pos)
+                    {
+                        let r = 8.0_f32;
+                        painter.rect_stroke(
+                            Rect::from_center_size(pos, vec2(r * 2.0, r * 2.0)),
+                            2.0,
+                            Stroke::new(1.5_f32, ACCENT),
+                            egui::StrokeKind::Outside,
+                        );
+                        painter.line_segment([Pos2::new(pos.x - 14.0, pos.y), Pos2::new(pos.x - r, pos.y)], Stroke::new(1.5_f32, ACCENT));
+                        painter.line_segment([Pos2::new(pos.x + r, pos.y), Pos2::new(pos.x + 14.0, pos.y)], Stroke::new(1.5_f32, ACCENT));
+                        painter.line_segment([Pos2::new(pos.x, pos.y - 14.0), Pos2::new(pos.x, pos.y - r)], Stroke::new(1.5_f32, ACCENT));
+                        painter.line_segment([Pos2::new(pos.x, pos.y + r), Pos2::new(pos.x, pos.y + 14.0)], Stroke::new(1.5_f32, ACCENT));
+                    } else if painting_tool
                         && let (Some(pos), Some(scan)) = (response.hover_pos(), &self.scan)
                         && img_rect.contains(pos)
                     {

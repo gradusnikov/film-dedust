@@ -27,6 +27,9 @@ pub struct ConvertOptions {
     pub white_pct: f32,
     /// Rebate border margin fraction ignored when metering base & levels (default 0.06).
     pub border_margin: f32,
+    /// Optional user-picked linear RGB film base (sampled from the clear film rebate).
+    /// When `None`, estimated automatically from the interior 99.5th percentile.
+    pub film_base: Option<[f32; 3]>,
 }
 
 impl Default for ConvertOptions {
@@ -38,8 +41,132 @@ impl Default for ConvertOptions {
             black_pct: 0.35,
             white_pct: 99.65,
             border_margin: 0.06,
+            film_base: None,
         }
     }
+}
+
+/// Samples the robust median linear RGB of an `(2*radius+1)^2` patch around `(cx, cy)`
+/// for interactive film-base picking on a clear negative rebate.
+pub fn sample_film_base(
+    rgb: &[[f32; 3]],
+    w: usize,
+    h: usize,
+    cx: usize,
+    cy: usize,
+    radius: usize,
+) -> [f32; 3] {
+    let x0 = cx.saturating_sub(radius);
+    let x1 = (cx + radius + 1).min(w);
+    let y0 = cy.saturating_sub(radius);
+    let y1 = (cy + radius + 1).min(h);
+    let mut ch: [Vec<f32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    for y in y0..y1 {
+        let row = y * w;
+        for x in x0..x1 {
+            let p = rgb[row + x];
+            for c in 0..3 {
+                ch[c].push(p[c].max(1e-4));
+            }
+        }
+    }
+    std::array::from_fn(|c| {
+        if ch[c].is_empty() {
+            0.5
+        } else {
+            percentile(&mut ch[c], 50.0).max(1e-3)
+        }
+    })
+}
+
+/// Trims opaque black negative-holder borders (e.g. a 6×6 negative centered on a 3:2 camera
+/// sensor) and bright unmasked backlight gaps from the metering rectangle before auto-levels.
+fn detect_metering_rect(rgb: &[[f32; 3]], w: usize, h: usize, margin: f32) -> (usize, usize, usize, usize) {
+    let mut mx = ((w as f32) * margin) as usize;
+    let mut my = ((h as f32) * margin) as usize;
+    if w < 32 || h < 32 {
+        return (mx, my, w.saturating_sub(mx), h.saturating_sub(my));
+    }
+
+    // Coarse 90th-percentile luminance of the central 50% of the frame (guaranteed inside film).
+    let mut center_lums = Vec::new();
+    let cy0 = h / 4;
+    let cy1 = (h * 3) / 4;
+    let cx0 = w / 4;
+    let cx1 = (w * 3) / 4;
+    let sx = ((cx1 - cx0) / 64).max(1);
+    let sy = ((cy1 - cy0) / 64).max(1);
+    for y in (cy0..cy1).step_by(sy) {
+        let row = y * w;
+        for x in (cx0..cx1).step_by(sx) {
+            let p = rgb[row + x];
+            center_lums.push((p[0] + p[1] + p[2]) * (1.0 / 3.0));
+        }
+    }
+    let ref_lum = if center_lums.is_empty() {
+        0.5
+    } else {
+        percentile(&mut center_lums, 90.0).max(0.02)
+    };
+    let dark_holder_thr = ref_lum * 0.10;
+
+    // Helper: 80th-percentile luminance of a column or row inside central span.
+    let col_p80 = |x: usize| -> f32 {
+        let mut v = Vec::with_capacity(64);
+        let step = ((h * 3 / 4 - h / 4) / 64).max(1);
+        for y in (h / 4..(h * 3) / 4).step_by(step) {
+            let p = rgb[y * w + x];
+            v.push((p[0] + p[1] + p[2]) * (1.0 / 3.0));
+        }
+        if v.is_empty() { 0.0 } else { percentile(&mut v, 80.0) }
+    };
+    let row_p80 = |y: usize| -> f32 {
+        let mut v = Vec::with_capacity(64);
+        let step = ((w * 3 / 4 - w / 4) / 64).max(1);
+        let row = y * w;
+        for x in (w / 4..(w * 3) / 4).step_by(step) {
+            let p = rgb[row + x];
+            v.push((p[0] + p[1] + p[2]) * (1.0 / 3.0));
+        }
+        if v.is_empty() { 0.0 } else { percentile(&mut v, 80.0) }
+    };
+
+    let max_trim_x = (w * 35) / 100;
+    let max_trim_y = (h * 35) / 100;
+    let step_x = (w / 256).max(1);
+    let step_y = (h / 256).max(1);
+
+    let mut left = 0usize;
+    while left < max_trim_x && (col_p80(left) < dark_holder_thr || col_p80(left) > 0.97) {
+        left += step_x;
+    }
+    let mut right = w - 1;
+    while (w - 1 - right) < max_trim_x && (col_p80(right) < dark_holder_thr || col_p80(right) > 0.97) {
+        right = right.saturating_sub(step_x);
+    }
+    let mut top = 0usize;
+    while top < max_trim_y && (row_p80(top) < dark_holder_thr || row_p80(top) > 0.97) {
+        top += step_y;
+    }
+    let mut bottom = h - 1;
+    while (h - 1 - bottom) < max_trim_y && (row_p80(bottom) < dark_holder_thr || row_p80(bottom) > 0.97) {
+        bottom = bottom.saturating_sub(step_y);
+    }
+
+    // Add a 4% inset past the detected holder edge to skip the film rebate / sprocket edge.
+    let inset_x = ((right.saturating_sub(left)) as f32 * 0.04) as usize;
+    let inset_y = ((bottom.saturating_sub(top)) as f32 * 0.04) as usize;
+    mx = mx.max(left + inset_x).min(w / 3);
+    my = my.max(top + inset_y).min(h / 3);
+    let x1 = (w.saturating_sub(((w as f32) * margin) as usize))
+        .min(right.saturating_sub(inset_x))
+        .max(mx + 16)
+        .min(w);
+    let y1 = (h.saturating_sub(((h as f32) * margin) as usize))
+        .min(bottom.saturating_sub(inset_y))
+        .max(my + 16)
+        .min(h);
+    (mx, my, x1, y1)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -109,18 +236,31 @@ pub fn invert_negative(
         FilmMode::Color => false,
     };
 
-    // Sample interior grid (excluding dark film rebate borders) to estimate film base & levels.
-    let mx = ((w as f32) * opts.border_margin) as usize;
-    let my = ((h as f32) * opts.border_margin) as usize;
-    let step_x = ((w - 2 * mx) / 256).max(1);
-    let step_y = ((h - 2 * my) / 256).max(1);
+    // Automatically detect the inner film area (excluding wide opaque camera-scan holders
+    // such as a 6×6 negative centered on a 3:2 sensor) before estimating levels.
+    let (x0, y0, x1, y1) = detect_metering_rect(rgb, w, h, opts.border_margin);
+    let step_x = ((x1 - x0) / 256).max(1);
+    let step_y = ((y1 - y0) / 256).max(1);
 
     let mut samples: [Vec<f32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-    for y in (my..h.saturating_sub(my)).step_by(step_y) {
-        for x in (mx..w.saturating_sub(mx)).step_by(step_x) {
+    let upper_lim = opts
+        .film_base
+        .map(|b| [b[0] * 1.15, b[1] * 1.15, b[2] * 1.15])
+        .unwrap_or([0.985; 3]);
+    let lower_lim = opts
+        .film_base
+        .map(|b| [(b[0] * 0.004).max(0.001), (b[1] * 0.004).max(0.001), (b[2] * 0.004).max(0.001)])
+        .unwrap_or([0.002; 3]);
+    for y in (y0..y1).step_by(step_y) {
+        for x in (x0..x1).step_by(step_x) {
             let p = rgb[y * w + x];
-            // Skip pure-black scan border / dead rebate and clipped backlight
-            if p[0] > 0.002 && p[1] > 0.002 && p[2] > 0.002 && p[0] < 0.985 && p[1] < 0.985 && p[2] < 0.985 {
+            if p[0] > lower_lim[0]
+                && p[1] > lower_lim[1]
+                && p[2] > lower_lim[2]
+                && p[0] < upper_lim[0]
+                && p[1] < upper_lim[1]
+                && p[2] < upper_lim[2]
+            {
                 for c in 0..3 {
                     samples[c].push(p[c]);
                 }
@@ -132,8 +272,8 @@ pub fn invert_negative(
         for s in &mut samples {
             s.clear();
         }
-        for y in (my..h.saturating_sub(my)).step_by(step_y) {
-            for x in (mx..w.saturating_sub(mx)).step_by(step_x) {
+        for y in (y0..y1).step_by(step_y) {
+            for x in (x0..x1).step_by(step_x) {
                 let p = rgb[y * w + x];
                 if p[1] > 1e-4 {
                     for c in 0..3 {
@@ -144,15 +284,20 @@ pub fn invert_negative(
         }
     }
 
-    // Film base = 99.5th percentile transmission (thinnest film = base + orange mask).
-    let base: [f32; 3] = std::array::from_fn(|c| {
-        if samples[c].is_empty() {
-            return 1.0;
-        }
-        percentile(&mut samples[c], 99.5).max(1e-3)
-    });
+    // Film base: user-picked rebate sample when supplied, else 99.5th percentile transmission.
+    let base: [f32; 3] = match opts.film_base {
+        Some(picked) => [picked[0].max(1e-3), picked[1].max(1e-3), picked[2].max(1e-3)],
+        None => std::array::from_fn(|c| {
+            if samples[c].is_empty() {
+                return 1.0;
+            }
+            percentile(&mut samples[c], 99.5).max(1e-3)
+        }),
+    };
 
-    // Compute density samples above base: d = log10(base / v)
+    // Compute density samples above base: d = log10(base / v).
+    // When film_base is user-picked, clamp dmin >= 0.0 so the picked clear rebate defines pure black.
+    let min_floor = if opts.film_base.is_some() { 0.0f32 } else { f32::NEG_INFINITY };
     let mut dens: [Vec<f32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     if is_bw {
         let mut d_all = Vec::with_capacity(samples[0].len());
@@ -163,7 +308,7 @@ pub fn invert_negative(
                 / 3.0;
             d_all.push(d);
         }
-        let lo = percentile(&mut d_all, opts.black_pct);
+        let lo = percentile(&mut d_all, opts.black_pct).max(min_floor);
         let hi = percentile(&mut d_all, opts.white_pct).max(lo + 0.15);
         dens[0] = vec![lo, hi];
     } else {
@@ -172,7 +317,7 @@ pub fn invert_negative(
                 .iter()
                 .map(|&v| (base[c] / v.max(EPS)).log10())
                 .collect();
-            let lo = percentile(&mut dc, opts.black_pct);
+            let lo = percentile(&mut dc, opts.black_pct).max(min_floor);
             let hi = percentile(&mut dc, opts.white_pct).max(lo + 0.15);
             dens[c] = vec![lo, hi];
         }
@@ -265,7 +410,49 @@ fn print_scurve(x: f32, strength: f32) -> f32 {
 }
 
 fn percentile(vals: &mut [f32], pct: f32) -> f32 {
+    if vals.is_empty() {
+        return 0.0;
+    }
     vals.sort_unstable_by(f32::total_cmp);
     let idx = (((vals.len() - 1) as f32) * (pct / 100.0)).round() as usize;
     vals[idx.min(vals.len() - 1)]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn holder_borders_do_not_crush_centered_6x6_negative_and_picked_base_works() {
+        let (w, h) = (180usize, 120usize);
+        let mut rgb = vec![[0.008f32; 3]; w * h]; // matte black negative holder on left/right 20%
+        for y in 6..114 {
+            for x in 36..144 {
+                // Inside 6x6 negative: transmission spans 0.06 (highlights) to 0.55 (film base)
+                let t = (x - 36) as f32 / 108.0;
+                let v = 0.06 + 0.49 * t;
+                rgb[y * w + x] = [v, v, v];
+            }
+        }
+        let (pos, rep) = invert_negative(&rgb, w, h, ConvertOptions::default());
+        assert!(rep.is_bw);
+        assert!(
+            pos[60 * w + 38][0] > 0.70,
+            "highlight crushed by holder border: got {:.3} (dmin={:?} dmax={:?})",
+            pos[60 * w + 38][0],
+            rep.dmin,
+            rep.dmax
+        );
+        let picked = sample_film_base(&rgb, w, h, 140, 60, 2);
+        let (_, rep2) = invert_negative(
+            &rgb,
+            w,
+            h,
+            ConvertOptions {
+                film_base: Some(picked),
+                ..Default::default()
+            },
+        );
+        assert!((rep2.base[0] - picked[0]).abs() < 1e-4);
+    }
 }
