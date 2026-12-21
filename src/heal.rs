@@ -1,12 +1,17 @@
-//! Texture-preserving film dust healing in linear log-transmission space.
+//! Texture-preserving film dust & scratch healing in linear log-transmission space.
 //!
-//! Each connected dust region (chunked into overlapping 128 × 128 pieces for long
-//! hairs/scratches) is healed in `log2(max(v, 1e-6))`:
+//! Each connected defect region is healed in `log2(max(v, 1e-6))`:
 //! - Tiny specks (≤ 24 px): fast harmonic (Laplace) membrane interpolation via SOR.
-//! - Medium and large dust blobs / hairs (> 24 px): **Poisson seamless cloning**
-//!   from the cleanest nearby matching donor patch (24 angles × 6 radii), copying
-//!   authentic film grain & high-frequency texture (`donor − harmonic(donor)`) onto
-//!   the target region's harmonic membrane (`harmonic(target)`).
+//! - Compact medium/large blobs (> 24 px): **Poisson seamless cloning** from the
+//!   cleanest nearby matching donor patch (24 angles × 6 radii), copying authentic
+//!   film grain & high-frequency texture (`donor − harmonic(donor)`) onto the
+//!   target region's harmonic membrane (`harmonic(target)`).
+//! - **Long thin scratches & hairs** (length ≥ 96 px, aspect ratio ≥ 6): split
+//!   along their principal axis into 72 px oriented strips and healed with
+//!   **perpendicular-constrained donor offsets** (`±(local_width + 4..36 px)`
+//!   normal to the local scratch tangent), pulling tone-matched grain from
+//!   immediately beside the scratch instead of sliding along it or jumping across
+//!   nearby sky/cloud/horizon boundaries.
 use rayon::prelude::*;
 
 const EPS: f32 = 1e-6;
@@ -14,6 +19,9 @@ const TINY: usize = 24;
 const PAD: usize = 5;
 const PIECE: usize = 128;
 const PIECE_MARGIN: usize = 16;
+const SCRATCH_MIN_LEN: f32 = 96.0;
+const SCRATCH_MIN_ASPECT: f32 = 6.0;
+const SCRATCH_STRIP: f32 = 72.0;
 const DISTANCES: [f32; 6] = [1.4, 2.0, 2.7, 3.5, 4.5, 6.0];
 const ANGLES: usize = 24;
 
@@ -30,7 +38,74 @@ struct Component {
     bounds: [usize; 4], // [x0, y0, x1, y1)
 }
 
+#[derive(Clone, Copy)]
+struct NormalHint {
+    nx: f32,
+    ny: f32,
+    width: f32,
+}
+
+struct HealPieceSpec {
+    pixels: Vec<usize>,
+    bounds: [usize; 4],
+    pad: usize,
+    normal_hint: Option<NormalHint>,
+}
+
 type PiecePatch = (Vec<(usize, [f32; 3])>, bool);
+
+/// Computes PCA major-axis tangent `(tx, ty)`, normal `(nx, ny)`, and projected
+/// `(min_t, max_t, min_n, max_n)` for a set of pixel indices.
+fn principal_frame(pixels: &[usize], w: usize) -> (f32, f32, f32, f32, f32, f32, f32, f32, f32, f32) {
+    let n = pixels.len().max(1) as f32;
+    let (mut mx, mut my) = (0.0f32, 0.0f32);
+    for &idx in pixels {
+        mx += (idx % w) as f32;
+        my += (idx / w) as f32;
+    }
+    mx /= n;
+    my /= n;
+
+    let (mut cxx, mut cxy, mut cyy) = (0.0f32, 0.0f32, 0.0f32);
+    for &idx in pixels {
+        let dx = (idx % w) as f32 - mx;
+        let dy = (idx / w) as f32 - my;
+        cxx += dx * dx;
+        cxy += dx * dy;
+        cyy += dy * dy;
+    }
+    let angle = 0.5 * (2.0 * cxy).atan2(cxx - cyy);
+    let tx = angle.cos();
+    let ty = angle.sin();
+    let nx = -ty;
+    let ny = tx;
+
+    let (mut t_min, mut t_max) = (f32::INFINITY, f32::NEG_INFINITY);
+    let (mut n_min, mut n_max) = (f32::INFINITY, f32::NEG_INFINITY);
+    for &idx in pixels {
+        let dx = (idx % w) as f32 - mx;
+        let dy = (idx / w) as f32 - my;
+        let pt = dx * tx + dy * ty;
+        let pn = dx * nx + dy * ny;
+        t_min = t_min.min(pt);
+        t_max = t_max.max(pt);
+        n_min = n_min.min(pn);
+        n_max = n_max.max(pn);
+    }
+    (mx, my, tx, ty, nx, ny, t_min, t_max, n_min, n_max)
+}
+
+fn tight_bounds(pixels: &[usize], w: usize) -> [usize; 4] {
+    let mut b = [usize::MAX, usize::MAX, 0, 0];
+    for &idx in pixels {
+        let (x, y) = (idx % w, idx / w);
+        b[0] = b[0].min(x);
+        b[1] = b[1].min(y);
+        b[2] = b[2].max(x + 1);
+        b[3] = b[3].max(y + 1);
+    }
+    b
+}
 
 /// Heals all `true` pixels in `mask` on an interleaved linear RGB `[H * W * 3]` buffer.
 pub fn heal_rgb(rgb: &mut [[f32; 3]], mask: &[bool], w: usize, h: usize) -> HealStats {
@@ -39,14 +114,61 @@ pub fn heal_rgb(rgb: &mut [[f32; 3]], mask: &[bool], w: usize, h: usize) -> Heal
         return HealStats::default();
     }
 
-    // Build healing pieces (splitting huge hair bounding boxes into 128x128 chunks).
-    let mut pieces: Vec<(Vec<usize>, [usize; 4], usize)> = Vec::new();
+    // Build healing pieces:
+    // - Long thin scratches/hairs -> 72 px oriented strips with perpendicular donor hint.
+    // - Large compact blobs -> 128 x 128 grid chunks.
+    // - Compact blobs <= 256 x 256 -> single piece.
+    let mut pieces: Vec<HealPieceSpec> = Vec::new();
     for c in &comps {
         let [x0, y0, x1, y1] = c.bounds;
         let bw = x1 - x0;
         let bh = y1 - y0;
-        if bw * bh <= 256 * 256 {
-            pieces.push((c.pixels.clone(), c.bounds, PAD));
+
+        let (mx, my, tx, ty, _nx, _ny, t_min, t_max, _n_min, _n_max) =
+            principal_frame(&c.pixels, w);
+        let length = (t_max - t_min).max(1.0);
+        let eff_width = (c.pixels.len() as f32 / length).max(1.0);
+
+        if length >= SCRATCH_MIN_LEN && length / eff_width >= SCRATCH_MIN_ASPECT {
+            let n_strips = (length / SCRATCH_STRIP).ceil().max(1.0) as usize;
+            let mut strips: Vec<Vec<usize>> = vec![Vec::new(); n_strips];
+            for &idx in &c.pixels {
+                let dx = (idx % w) as f32 - mx;
+                let dy = (idx / w) as f32 - my;
+                let proj = dx * tx + dy * ty;
+                let s = (((proj - t_min) / SCRATCH_STRIP).floor().max(0.0) as usize)
+                    .min(n_strips - 1);
+                strips[s].push(idx);
+            }
+            for pxs in strips {
+                if pxs.is_empty() {
+                    continue;
+                }
+                let (_, _, _, _, lnx, lny, lt_min, lt_max, ln_min, ln_max) =
+                    principal_frame(&pxs, w);
+                let l_len = (lt_max - lt_min).max(1.0);
+                let l_w = (ln_max - ln_min + 1.0)
+                    .min((pxs.len() as f32 / l_len) * 2.2 + 2.0)
+                    .clamp(2.0, 28.0);
+                let b = tight_bounds(&pxs, w);
+                pieces.push(HealPieceSpec {
+                    pixels: pxs,
+                    bounds: b,
+                    pad: 6,
+                    normal_hint: Some(NormalHint {
+                        nx: lnx,
+                        ny: lny,
+                        width: l_w,
+                    }),
+                });
+            }
+        } else if bw * bh <= 256 * 256 {
+            pieces.push(HealPieceSpec {
+                pixels: c.pixels.clone(),
+                bounds: c.bounds,
+                pad: PAD,
+                normal_hint: None,
+            });
         } else {
             // Partition pixels into PIECE x PIECE grid cells.
             let gx0 = x0 / PIECE;
@@ -64,15 +186,13 @@ pub fn heal_rgb(rgb: &mut [[f32; 3]], mask: &[bool], w: usize, h: usize) -> Heal
                 if pxs.is_empty() {
                     continue;
                 }
-                let mut b = [usize::MAX, usize::MAX, 0, 0];
-                for &idx in &pxs {
-                    let (x, y) = (idx % w, idx / w);
-                    b[0] = b[0].min(x);
-                    b[1] = b[1].min(y);
-                    b[2] = b[2].max(x + 1);
-                    b[3] = b[3].max(y + 1);
-                }
-                pieces.push((pxs, b, PIECE_MARGIN));
+                let b = tight_bounds(&pxs, w);
+                pieces.push(HealPieceSpec {
+                    pixels: pxs,
+                    bounds: b,
+                    pad: PIECE_MARGIN,
+                    normal_hint: None,
+                });
             }
         }
     }
@@ -81,7 +201,18 @@ pub fn heal_rgb(rgb: &mut [[f32; 3]], mask: &[bool], w: usize, h: usize) -> Heal
     let img_ref: &[[f32; 3]] = rgb;
     let results: Vec<PiecePatch> = pieces
         .par_iter()
-        .map(|(pxs, bounds, pad)| heal_piece(img_ref, mask, w, h, pxs, *bounds, *pad))
+        .map(|spec| {
+            heal_piece(
+                img_ref,
+                mask,
+                w,
+                h,
+                &spec.pixels,
+                spec.bounds,
+                spec.pad,
+                spec.normal_hint,
+            )
+        })
         .collect();
 
     let mut stats = HealStats {
@@ -144,6 +275,7 @@ fn extract_components(mask: &[bool], w: usize, h: usize) -> Vec<Component> {
     comps
 }
 
+#[allow(clippy::too_many_arguments)]
 fn heal_piece(
     rgb: &[[f32; 3]],
     global_mask: &[bool],
@@ -152,6 +284,7 @@ fn heal_piece(
     pixels: &[usize],
     bounds: [usize; 4],
     pad: usize,
+    normal_hint: Option<NormalHint>,
 ) -> (Vec<(usize, [f32; 3])>, bool) {
     let [bx0, by0, bx1, by1] = bounds;
     let x0 = bx0.saturating_sub(pad);
@@ -204,7 +337,19 @@ fn heal_piece(
 
     // Search for a clean nearby donor patch if region is big enough to show grain.
     let donor_offset = if pixels.len() > TINY {
-        find_donor(rgb, global_mask, w, h, x0, y0, pw, ph, &local_mask, &target_log)
+        find_donor(
+            rgb,
+            global_mask,
+            w,
+            h,
+            x0,
+            y0,
+            pw,
+            ph,
+            &local_mask,
+            &target_log,
+            normal_hint,
+        )
     } else {
         None
     };
@@ -342,6 +487,9 @@ fn solve_harmonic(
 }
 
 /// Finds the cleanest nearby donor patch `(dx, dy)` whose border matches the target ring.
+/// When `normal_hint` is present (long scratch/hair strip), prioritizes tight perpendicular
+/// offsets on both sides of the scratch so donors stay tone- and grain-matched right beside
+/// the defect instead of jumping across distant sky/cloud/horizon boundaries.
 #[allow(clippy::too_many_arguments)]
 fn find_donor(
     rgb: &[[f32; 3]],
@@ -354,8 +502,9 @@ fn find_donor(
     ph: usize,
     local_mask: &[bool],
     target_log: &[[f32; 3]],
+    normal_hint: Option<NormalHint>,
 ) -> Option<(isize, isize)> {
-    // Collect clean border ring pixels around `local_mask` (up to ~200 samples for speed).
+    // Collect clean border ring pixels around `local_mask` (up to ~160 samples for speed).
     let mut ring = Vec::new();
     for ly in 0..ph {
         for lx in 0..pw {
@@ -384,48 +533,123 @@ fn find_donor(
         .map(|i| (i % pw, i / pw))
         .collect();
 
-    let base_r = (pw.max(ph) as f32 * 0.5).max(8.0);
+    let eval_candidate = |dx: isize, dy: isize, dist_penalty: f32| -> Option<f32> {
+        let nx0 = x0 as isize + dx;
+        let ny0 = y0 as isize + dy;
+        if nx0 < 0 || ny0 < 0 || (nx0 as usize + pw) > w || (ny0 as usize + ph) > h {
+            return None;
+        }
+        let clean = masked_pts.iter().all(|&(lx, ly)| {
+            let gi = (ny0 as usize + ly) * w + (nx0 as usize + lx);
+            !global_mask[gi]
+        });
+        if !clean {
+            return None;
+        }
+        let mut err = 0.0f32;
+        for &(lx, ly, tlog) in &sampled_ring {
+            let gi = (ny0 as usize + ly) * w + (nx0 as usize + lx);
+            let p = rgb[gi];
+            for c in 0..3 {
+                let d = p[c].max(EPS).log2() - tlog[c];
+                err += d * d;
+            }
+        }
+        Some(err / (sampled_ring.len() as f32) + dist_penalty)
+    };
+
     let mut best: Option<(f32, isize, isize)> = None;
 
+    // 1. Perpendicular-strip search for long scratches/hairs.
+    if let Some(hint) = normal_hint {
+        let tx = hint.ny;
+        let ty = -hint.nx;
+        let perp_gaps: [f32; 9] = [3.0, 5.0, 8.0, 11.0, 15.0, 20.0, 26.0, 34.0, 44.0];
+        let tan_shifts: [f32; 5] = [0.0, -6.0, 6.0, -14.0, 14.0];
+        for (gi, &gap) in perp_gaps.iter().enumerate() {
+            let d_perp = hint.width + gap;
+            for &side in &[-1.0f32, 1.0f32] {
+                for &t_shift in &tan_shifts {
+                    let dx = (side * d_perp * hint.nx + t_shift * tx).round() as isize;
+                    let dy = (side * d_perp * hint.ny + t_shift * ty).round() as isize;
+                    if let Some(score) = eval_candidate(dx, dy, 0.0015 * gi as f32)
+                        && best.is_none_or(|b| score < b.0)
+                    {
+                        best = Some((score, dx, dy));
+                    }
+                }
+            }
+            if let Some((score, _, _)) = best
+                && score < 0.025
+            {
+                return best.map(|(_, dx, dy)| (dx, dy));
+            }
+        }
+        if best.is_some() {
+            return best.map(|(_, dx, dy)| (dx, dy));
+        }
+    }
+
+    // 2. Standard isotropic radial search (compact blobs & fallback).
+    let base_r = (pw.max(ph) as f32 * 0.5).max(8.0);
     for &mult in &DISTANCES {
         let r = base_r * mult;
         for a in 0..ANGLES {
             let theta = (a as f32) * std::f32::consts::TAU / (ANGLES as f32);
             let dx = (r * theta.cos()).round() as isize;
             let dy = (r * theta.sin()).round() as isize;
-            let nx0 = x0 as isize + dx;
-            let ny0 = y0 as isize + dy;
-            if nx0 < 0 || ny0 < 0 || (nx0 as usize + pw) > w || (ny0 as usize + ph) > h {
-                continue;
-            }
-            // Reject any donor patch that overlaps ANY masked dust pixel!
-            let clean = masked_pts.iter().all(|&(lx, ly)| {
-                let gi = (ny0 as usize + ly) * w + (nx0 as usize + lx);
-                !global_mask[gi]
-            });
-            if !clean {
-                continue;
-            }
-            // Score by mean squared log-density match along the border ring + slight distance preference.
-            let mut err = 0.0f32;
-            for &(lx, ly, tlog) in &sampled_ring {
-                let gi = (ny0 as usize + ly) * w + (nx0 as usize + lx);
-                let p = rgb[gi];
-                for c in 0..3 {
-                    let d = p[c].max(EPS).log2() - tlog[c];
-                    err += d * d;
-                }
-            }
-            let score = err / (sampled_ring.len() as f32) + 0.002 * mult;
-            if best.is_none_or(|b| score < b.0) {
+            if let Some(score) = eval_candidate(dx, dy, 0.002 * mult)
+                && best.is_none_or(|b| score < b.0)
+            {
                 best = Some((score, dx, dy));
             }
         }
-        // Early stop if we already found a super tight nearby match.
-        if let Some((score, _, _)) = best && score < 0.02 {
+        if let Some((score, _, _)) = best
+            && score < 0.02
+        {
             break;
         }
     }
 
     best.map(|(_, dx, dy)| (dx, dy))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn perpendicular_strip_healer_removes_long_scratch_on_gradient() {
+        let (w, h) = (360usize, 120usize);
+        let mut clean = vec![[0.0f32; 3]; w * h];
+        for y in 0..h {
+            // Smooth vertical sky gradient with subtle deterministic grain
+            let base = 0.08 + 0.12 * (y as f32 / h as f32);
+            for x in 0..w {
+                let g = (((x * 37 + y * 91) % 19) as f32 / 19.0 - 0.5) * 0.008;
+                let v = (base + g).clamp(0.01, 0.99);
+                clean[y * w + x] = [v, v, v];
+            }
+        }
+        let mut img = clean.clone();
+        let mut mask = vec![false; w * h];
+        // Inject a 300 x 8 px horizontal dark scratch across the middle
+        for y in 56..64 {
+            for x in 30..330 {
+                img[y * w + x] = [0.02, 0.02, 0.02];
+                mask[y * w + x] = true;
+            }
+        }
+        let stats = heal_rgb(&mut img, &mask, w, h);
+        assert_eq!(stats.regions, 1);
+        assert!(stats.donor_pieces >= 4, "expected oriented strips, got {:?}", stats);
+        let err: f32 = mask
+            .iter()
+            .enumerate()
+            .filter(|&(_, &m)| m)
+            .map(|(i, _)| (img[i][0] - clean[i][0]).abs())
+            .sum::<f32>()
+            / stats.healed_pixels as f32;
+        assert!(err < 0.01, "expected tight residual error after perpendicular healing, got {err}");
+    }
 }
