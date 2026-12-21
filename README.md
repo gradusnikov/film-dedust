@@ -2,12 +2,18 @@
 
 Standalone Rust CLI and desktop GUI for **AI film dust removal** and **physically-based negative-to-positive conversion**.
 
+![film-dedust desktop GUI split-screen preview](docs/images/gui-screenshot.png)
+
 - Uses [`film-dust`](https://github.com/gradusnikov/film-dust) (`v6` / `r22-dual` ONNX pack, RGB + monochrome) with **mask-aware contrast filtering** (excludes detected dust + 2 px halo via BFS before estimating local background and grain, so large 300–800 px dust blobs and dense dust clouds are never self-contaminated).
-- **Texture-preserving Poisson seamless cloning** in linear log-transmission space (clones authentic nearby film grain onto healed dust blobs; Laplace membrane diffusion for tiny specks; chunked 128 × 128 pieces for long hairs).
+- **Texture-preserving Poisson seamless cloning** in linear log-transmission space (clones authentic nearby film grain onto healed dust blobs; Laplace membrane diffusion for tiny specks; **perpendicular-strip donor healing** for long scratches and hairs so donors stay tone-matched right beside the defect).
 - **Physically-based log-density negative inversion** (automatic B&W / colour detection, orange-mask / film-base removal, per-channel auto-levels, filmic print highlight roll-off and paper S-curve).
 - **Desktop GUI (`film-dedust-gui`)**: dark-themed `egui`/`eframe` interface styled after `rawmakase-scanner` with drag-and-drop scan loading, live Before / After / Split / Overlay comparison, `Fit` / `100%` / `200%` pan & zoom, cached ONNX confidence map for instant Sensitivity / Dilation / Filter re-healing, live negative-to-positive preview controls, export, and batch folder processing.
 
-## Build
+## Download
+
+Self-contained prebuilt archives (including `film-dedust-gui`, `film-dedust`, ONNX Runtime, and the bundled `film-dust v6 / r22-dual` model pack) are available on the [GitHub Releases](https://github.com/gradusnikov/film-dedust/releases) page for **Windows (`x86_64`)** and **Linux (`x86_64`)**. Extract and launch `film-dedust-gui` — the bundled model and ONNX Runtime are discovered automatically.
+
+## Build from source
 
 ```sh
 cargo build --release --bins
