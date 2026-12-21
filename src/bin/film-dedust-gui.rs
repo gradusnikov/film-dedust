@@ -1,0 +1,1177 @@
+//! `film-dedust-gui`: Desktop UI for AI film dust removal and negative conversion,
+//! styled after `rawmakase-scanner` (dark slate workspace, warm amber accent,
+//! right controls sidebar, central zoomable/split preview canvas, bottom status bar).
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+use anyhow::{Context, Result};
+use eframe::egui::{self, Color32, ColorImage, Pos2, Rect, RichText, Sense, Stroke, Vec2, vec2};
+use film_dedust::{
+    default_model_dir, heal, mask_contrast, negative, samples_to_linear_rgb,
+    write_linear_u16_tiff, write_mask_png, write_positive,
+};
+use film_dust::{DustModel, Pack, intensity, runtime, scanner, tiler};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
+
+const ACCENT: Color32 = Color32::from_rgb(255, 180, 103);
+const MUTED: Color32 = Color32::from_rgb(168, 175, 184);
+const PANEL_BG: Color32 = Color32::from_rgb(38, 40, 44);
+const CANVAS_BG: Color32 = Color32::from_rgb(20, 21, 23);
+const STATUS_BG: Color32 = Color32::from_gray(34);
+const PREVIEW_MAX_EDGE: usize = 2048;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ViewMode {
+    After,
+    Before,
+    Split,
+    Overlay,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ZoomMode {
+    Fit,
+    OneToOne,
+    TwoX,
+}
+
+#[derive(Default)]
+struct Progress {
+    done: AtomicUsize,
+    total: AtomicUsize,
+    cancel: AtomicBool,
+}
+
+impl Progress {
+    fn percent(&self) -> usize {
+        let t = self.total.load(Ordering::Relaxed);
+        if t == 0 {
+            return 0;
+        }
+        (self.done.load(Ordering::Relaxed) * 100 / t).min(100)
+    }
+}
+
+struct LoadedScan {
+    path: PathBuf,
+    w: usize,
+    h: usize,
+    channels: usize,
+    samples: Arc<Vec<u16>>,
+    luma: Arc<Vec<f32>>,
+    raw_rgb: Arc<Vec<[f32; 3]>>,
+}
+
+struct DustResult {
+    confidence: Arc<Vec<f32>>,
+    mask: Arc<Vec<bool>>,
+    healed_rgb: Arc<Vec<[f32; 3]>>,
+    kept_components: usize,
+    found_components: usize,
+    heal_stats: heal::HealStats,
+    infer_secs: Option<f32>,
+    heal_secs: f32,
+}
+
+enum Event {
+    Loaded(LoadedScan),
+    Detected(DustResult),
+    Rehealed {
+        mask: Arc<Vec<bool>>,
+        healed_rgb: Arc<Vec<[f32; 3]>>,
+        kept_components: usize,
+        found_components: usize,
+        heal_stats: heal::HealStats,
+        heal_secs: f32,
+    },
+    Saved(String),
+    BatchDone(String),
+}
+
+struct Work {
+    rx: mpsc::Receiver<Result<Event>>,
+    progress: Arc<Progress>,
+    label: String,
+}
+
+struct App {
+    model_dir: Option<PathBuf>,
+    assume_linear: bool,
+    sensitivity: f32,
+    use_contrast_filter: bool,
+    dilate: usize,
+
+    invert: bool,
+    film_mode: negative::FilmMode,
+    exposure: f32,
+    contrast: f32,
+
+    view_mode: ViewMode,
+    split_pos: f32,
+    zoom: ZoomMode,
+    pan: Vec2,
+
+    scan: Option<LoadedScan>,
+    dust: Option<DustResult>,
+    before_pos: Option<Vec<[f32; 3]>>,
+    after_pos: Option<Vec<[f32; 3]>>,
+    preview_dims: (usize, usize),
+    texture: Option<egui::TextureHandle>,
+    preview_dirty: bool,
+
+    work: Option<Work>,
+    status: String,
+    error: bool,
+}
+
+impl App {
+    fn new(initial_file: Option<PathBuf>) -> Self {
+        let model_dir = default_model_dir();
+        let status = match &model_dir {
+            Some(d) => format!("Ready · model pack: {}", d.display()),
+            None => "Open a 16-bit linear negative scan (TIFF/DNG) and select a film-dust model pack.".into(),
+        };
+        let mut app = Self {
+            model_dir,
+            assume_linear: true,
+            sensitivity: 50.0,
+            use_contrast_filter: true,
+            dilate: 2,
+            invert: true,
+            film_mode: negative::FilmMode::Auto,
+            exposure: 0.0,
+            contrast: 1.0,
+            view_mode: ViewMode::After,
+            split_pos: 0.5,
+            zoom: ZoomMode::Fit,
+            pan: Vec2::ZERO,
+            scan: None,
+            dust: None,
+            before_pos: None,
+            after_pos: None,
+            preview_dims: (0, 0),
+            texture: None,
+            preview_dirty: false,
+            work: None,
+            status,
+            error: false,
+        };
+        if let Some(p) = initial_file {
+            app.load_file(p);
+        }
+        app
+    }
+
+    fn start(
+        &mut self,
+        label: String,
+        action: impl FnOnce(Arc<Progress>) -> Result<Event> + Send + 'static,
+    ) {
+        let (tx, rx) = mpsc::channel();
+        let progress = Arc::new(Progress::default());
+        let wp = progress.clone();
+        self.error = false;
+        match std::thread::Builder::new()
+            .name("film-dedust-worker".into())
+            .spawn(move || {
+                let _ = tx.send(action(wp));
+            }) {
+            Ok(_) => {
+                self.work = Some(Work {
+                    rx,
+                    progress,
+                    label,
+                });
+            }
+            Err(e) => {
+                self.status = format!("Could not start worker thread: {e}");
+                self.error = true;
+            }
+        }
+    }
+
+    fn load_file(&mut self, path: PathBuf) {
+        let assume = self.assume_linear;
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        self.start(format!("Loading {name}"), move |_| {
+            let policy = if assume {
+                scanner::Policy::AssumeLinearNegative
+            } else {
+                scanner::Policy::Contract
+            };
+            let scan = scanner::read(&path, policy)
+                .with_context(|| format!("reading {}", path.display()))?;
+            let w = scan.width as usize;
+            let h = scan.height as usize;
+            let luma = intensity::from_samples(&scan.samples, scan.channels)
+                .context("computing 1-channel intensity")?;
+            let raw_rgb = samples_to_linear_rgb(&scan.samples, scan.channels)?;
+            Ok(Event::Loaded(LoadedScan {
+                path,
+                w,
+                h,
+                channels: scan.channels,
+                samples: Arc::new(scan.samples),
+                luma: Arc::new(luma),
+                raw_rgb: Arc::new(raw_rgb),
+            }))
+        });
+    }
+
+    fn run_detect(&mut self) {
+        let Some(scan) = &self.scan else { return };
+        let Some(model_dir) = self.model_dir.clone() else {
+            self.status = "Choose a film-dust model pack folder first.".into();
+            self.error = true;
+            return;
+        };
+        let samples = scan.samples.clone();
+        let luma = scan.luma.clone();
+        let raw_rgb = scan.raw_rgb.clone();
+        let w = scan.w;
+        let h = scan.h;
+        let channels = scan.channels;
+        let sensitivity = self.sensitivity;
+        let use_filter = self.use_contrast_filter;
+        let dilate = self.dilate;
+
+        self.start("Detecting & healing dust".into(), move |progress| {
+            let t_inf = Instant::now();
+            let pack = Pack::open(&model_dir)
+                .with_context(|| format!("opening model pack {}", model_dir.display()))?;
+            let rt_cands = runtime::process_candidates(None);
+            let mut model =
+                DustModel::load(pack, &rt_cands, None).context("loading ONNX Runtime & model")?;
+            let in_ch = model.pack().contract.input.channels;
+            let tiling = model.pack().contract.tiling;
+            let model_in = match in_ch {
+                3 => intensity::rgb_from_samples(&samples, channels)
+                    .context("building 3-ch RGB input")?,
+                _ => (*luma).clone(),
+            };
+            let conf = tiler::run_frame_channels(
+                &mut model,
+                &model_in,
+                in_ch,
+                w,
+                h,
+                tiling,
+                Some(&progress.cancel),
+                &mut |done, total| {
+                    progress.done.store(done, Ordering::Relaxed);
+                    progress.total.store(total, Ordering::Relaxed);
+                },
+            )
+            .context("running tiled ONNX inference")?;
+            let infer_secs = t_inf.elapsed().as_secs_f32();
+            if progress.cancel.load(Ordering::Relaxed) {
+                anyhow::bail!("Detection cancelled");
+            }
+
+            let t_heal = Instant::now();
+            let (thr, mc) = mask_contrast::operating_point(sensitivity);
+            let filtered = mask_contrast::filter_detections(
+                &conf,
+                &luma,
+                w,
+                h,
+                thr,
+                use_filter.then_some(mc),
+            );
+            let dilated = mask_contrast::dilate_mask(&filtered.mask, w, h, dilate);
+            let mut healed = (*raw_rgb).clone();
+            let heal_stats = heal::heal_rgb(&mut healed, &dilated, w, h);
+            let heal_secs = t_heal.elapsed().as_secs_f32();
+
+            Ok(Event::Detected(DustResult {
+                confidence: Arc::new(conf),
+                mask: Arc::new(dilated),
+                healed_rgb: Arc::new(healed),
+                kept_components: filtered.kept_components,
+                found_components: filtered.found_components,
+                heal_stats,
+                infer_secs: Some(infer_secs),
+                heal_secs,
+            }))
+        });
+    }
+
+    fn run_reheal(&mut self) {
+        let (Some(scan), Some(dust)) = (&self.scan, &self.dust) else {
+            return;
+        };
+        let conf = dust.confidence.clone();
+        let luma = scan.luma.clone();
+        let raw_rgb = scan.raw_rgb.clone();
+        let w = scan.w;
+        let h = scan.h;
+        let sensitivity = self.sensitivity;
+        let use_filter = self.use_contrast_filter;
+        let dilate = self.dilate;
+
+        self.start("Re-filtering & healing".into(), move |_| {
+            let t0 = Instant::now();
+            let (thr, mc) = mask_contrast::operating_point(sensitivity);
+            let filtered = mask_contrast::filter_detections(
+                &conf,
+                &luma,
+                w,
+                h,
+                thr,
+                use_filter.then_some(mc),
+            );
+            let dilated = mask_contrast::dilate_mask(&filtered.mask, w, h, dilate);
+            let mut healed = (*raw_rgb).clone();
+            let heal_stats = heal::heal_rgb(&mut healed, &dilated, w, h);
+            Ok(Event::Rehealed {
+                mask: Arc::new(dilated),
+                healed_rgb: Arc::new(healed),
+                kept_components: filtered.kept_components,
+                found_components: filtered.found_components,
+                heal_stats,
+                heal_secs: t0.elapsed().as_secs_f32(),
+            })
+        });
+    }
+
+    fn save_positive(&mut self, dest: PathBuf) {
+        let Some(scan) = &self.scan else { return };
+        let rgb = self
+            .dust
+            .as_ref()
+            .map(|d| d.healed_rgb.clone())
+            .unwrap_or_else(|| scan.raw_rgb.clone());
+        let w = scan.w;
+        let h = scan.h;
+        let invert = self.invert;
+        let opts = self.convert_opts();
+        let gray = scan.channels == 1;
+
+        self.start(format!("Saving {}", dest.display()), move |_| {
+            if invert {
+                let (pos, _) = negative::invert_negative(&rgb, w, h, opts);
+                write_positive(&dest, &pos, w, h, 94)?;
+            } else {
+                write_linear_u16_tiff(&dest, &rgb, w, h, gray)?;
+            }
+            Ok(Event::Saved(format!("Saved {}", dest.display())))
+        });
+    }
+
+    fn save_healed_negative(&mut self, dest: PathBuf) {
+        let Some(scan) = &self.scan else { return };
+        let rgb = self
+            .dust
+            .as_ref()
+            .map(|d| d.healed_rgb.clone())
+            .unwrap_or_else(|| scan.raw_rgb.clone());
+        let w = scan.w;
+        let h = scan.h;
+        let gray = scan.channels == 1;
+        self.start(format!("Saving {}", dest.display()), move |_| {
+            write_linear_u16_tiff(&dest, &rgb, w, h, gray)?;
+            Ok(Event::Saved(format!("Saved healed negative {}", dest.display())))
+        });
+    }
+
+    fn save_mask(&mut self, dest: PathBuf) {
+        let (Some(scan), Some(dust)) = (&self.scan, &self.dust) else {
+            return;
+        };
+        let mask = dust.mask.clone();
+        let (w, h) = (scan.w, scan.h);
+        self.start(format!("Saving mask {}", dest.display()), move |_| {
+            write_mask_png(&dest, &mask, w, h)?;
+            Ok(Event::Saved(format!("Saved mask {}", dest.display())))
+        });
+    }
+
+    fn run_batch(&mut self, in_dir: PathBuf, out_dir: PathBuf) {
+        let Some(model_dir) = self.model_dir.clone() else {
+            self.status = "Choose a film-dust model pack folder before batch processing.".into();
+            self.error = true;
+            return;
+        };
+        let assume = self.assume_linear;
+        let sensitivity = self.sensitivity;
+        let use_filter = self.use_contrast_filter;
+        let dilate = self.dilate;
+        let invert = self.invert;
+        let opts = self.convert_opts();
+
+        self.start("Batch processing folder".into(), move |progress| {
+            let mut files: Vec<PathBuf> = std::fs::read_dir(&in_dir)?
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| {
+                    p.is_file()
+                        && p.extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "tif" | "tiff" | "dng"))
+                })
+                .collect();
+            files.sort();
+            if files.is_empty() {
+                anyhow::bail!("No .tif / .tiff / .dng scans found in {}", in_dir.display());
+            }
+            std::fs::create_dir_all(&out_dir)?;
+            let pack = Pack::open(&model_dir)?;
+            let rt_cands = runtime::process_candidates(None);
+            let mut model = DustModel::load(pack, &rt_cands, None)?;
+            let in_ch = model.pack().contract.input.channels;
+            let tiling = model.pack().contract.tiling;
+            let (thr, mc) = mask_contrast::operating_point(sensitivity);
+
+            progress.total.store(files.len(), Ordering::Relaxed);
+            let mut processed = 0usize;
+            for (idx, path) in files.iter().enumerate() {
+                if progress.cancel.load(Ordering::Relaxed) {
+                    return Ok(Event::BatchDone(format!(
+                        "Batch cancelled after {processed}/{} scans",
+                        files.len()
+                    )));
+                }
+                let policy = if assume {
+                    scanner::Policy::AssumeLinearNegative
+                } else {
+                    scanner::Policy::Contract
+                };
+                let scan = scanner::read(path, policy)?;
+                let (w, h) = (scan.width as usize, scan.height as usize);
+                let luma = intensity::from_samples(&scan.samples, scan.channels)
+                    .context("intensity")?;
+                let mut rgb = samples_to_linear_rgb(&scan.samples, scan.channels)?;
+                let model_in = match in_ch {
+                    3 => intensity::rgb_from_samples(&scan.samples, scan.channels)
+                        .context("rgb input")?,
+                    _ => luma.clone(),
+                };
+                let conf = tiler::run_frame_channels(
+                    &mut model,
+                    &model_in,
+                    in_ch,
+                    w,
+                    h,
+                    tiling,
+                    Some(&progress.cancel),
+                    &mut |_, _| {},
+                )?;
+                let filtered = mask_contrast::filter_detections(
+                    &conf,
+                    &luma,
+                    w,
+                    h,
+                    thr,
+                    use_filter.then_some(mc),
+                );
+                let dilated = mask_contrast::dilate_mask(&filtered.mask, w, h, dilate);
+                heal::heal_rgb(&mut rgb, &dilated, w, h);
+
+                let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("scan");
+                if invert {
+                    let dest = out_dir.join(format!("{stem}-dedust.jpg"));
+                    let (pos, _) = negative::invert_negative(&rgb, w, h, opts);
+                    write_positive(&dest, &pos, w, h, 94)?;
+                } else {
+                    let dest = out_dir.join(format!("{stem}-dedust.tif"));
+                    write_linear_u16_tiff(&dest, &rgb, w, h, scan.channels == 1)?;
+                }
+                processed += 1;
+                progress.done.store(idx + 1, Ordering::Relaxed);
+            }
+            Ok(Event::BatchDone(format!(
+                "Batch finished: {processed} scan(s) written to {}",
+                out_dir.display()
+            )))
+        });
+    }
+
+    fn convert_opts(&self) -> negative::ConvertOptions {
+        negative::ConvertOptions {
+            film: self.film_mode,
+            exposure: self.exposure,
+            contrast: self.contrast,
+            ..Default::default()
+        }
+    }
+
+    fn rebuild_converted_buffers(&mut self) {
+        let Some(scan) = &self.scan else {
+            self.before_pos = None;
+            self.after_pos = None;
+            return;
+        };
+        let (pw, ph) = preview_size(scan.w, scan.h);
+        self.preview_dims = (pw, ph);
+        let raw_ds = downsample_rgb(&scan.raw_rgb, scan.w, scan.h, pw, ph);
+        let opts = self.convert_opts();
+        self.before_pos = Some(if self.invert {
+            negative::invert_negative(&raw_ds, pw, ph, opts).0
+        } else {
+            raw_ds.iter().map(|p| p.map(|v| v.powf(1.0 / 2.2))).collect()
+        });
+        if let Some(dust) = &self.dust {
+            let heal_ds = downsample_rgb(&dust.healed_rgb, scan.w, scan.h, pw, ph);
+            self.after_pos = Some(if self.invert {
+                negative::invert_negative(&heal_ds, pw, ph, opts).0
+            } else {
+                heal_ds.iter().map(|p| p.map(|v| v.powf(1.0 / 2.2))).collect()
+            });
+        } else {
+            self.after_pos = None;
+        }
+        self.preview_dirty = true;
+    }
+
+    fn refresh_texture(&mut self, ctx: &egui::Context) {
+        let Some(before) = &self.before_pos else {
+            self.texture = None;
+            self.preview_dirty = false;
+            return;
+        };
+        let (pw, ph) = self.preview_dims;
+        let after = self.after_pos.as_ref();
+        let split_x = ((pw as f32) * self.split_pos).round() as usize;
+
+        let mut pixels = Vec::with_capacity(pw * ph * 4);
+        match self.view_mode {
+            ViewMode::Before => {
+                for p in before {
+                    push_rgba(&mut pixels, *p);
+                }
+            }
+            ViewMode::After => {
+                let src = after.unwrap_or(before);
+                for p in src {
+                    push_rgba(&mut pixels, *p);
+                }
+            }
+            ViewMode::Split => {
+                let right = after.unwrap_or(before);
+                for y in 0..ph {
+                    let row = y * pw;
+                    for x in 0..pw {
+                        let p = if x < split_x {
+                            before[row + x]
+                        } else {
+                            right[row + x]
+                        };
+                        push_rgba(&mut pixels, p);
+                    }
+                }
+            }
+            ViewMode::Overlay => {
+                let (scan_opt, dust_opt) = (&self.scan, &self.dust);
+                if let (Some(scan), Some(dust)) = (scan_opt, dust_opt) {
+                    let mask_ds = downsample_mask(&dust.mask, scan.w, scan.h, pw, ph);
+                    for (i, &p) in before.iter().enumerate() {
+                        let out = if mask_ds[i] {
+                            [
+                                0.25 * p[0] + 0.75,
+                                0.25 * p[1] + 0.16,
+                                0.25 * p[2] + 0.14,
+                            ]
+                        } else {
+                            p
+                        };
+                        push_rgba(&mut pixels, out);
+                    }
+                } else {
+                    for p in before {
+                        push_rgba(&mut pixels, *p);
+                    }
+                }
+            }
+        }
+
+        let image = ColorImage::from_rgba_unmultiplied([pw, ph], &pixels);
+        self.texture = Some(ctx.load_texture("preview", image, egui::TextureOptions::LINEAR));
+        self.preview_dirty = false;
+    }
+
+    fn poll_work(&mut self, ctx: &egui::Context) {
+        let done = self.work.as_ref().and_then(|w| w.rx.try_recv().ok());
+        let Some(result) = done else { return };
+        self.work = None;
+        match result {
+            Ok(Event::Loaded(scan)) => {
+                let name = scan.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                self.status = format!(
+                    "Loaded {name} · {} × {} ({} ch)",
+                    scan.w, scan.h, scan.channels
+                );
+                self.scan = Some(scan);
+                self.dust = None;
+                self.zoom = ZoomMode::Fit;
+                self.pan = Vec2::ZERO;
+                self.rebuild_converted_buffers();
+                self.refresh_texture(ctx);
+            }
+            Ok(Event::Detected(d)) => {
+                self.status = format!(
+                    "Detected {}/{} dust regions · healed {} ({} px) in {:.1}s + {:.2}s",
+                    d.kept_components,
+                    d.found_components,
+                    d.heal_stats.regions,
+                    d.heal_stats.healed_pixels,
+                    d.infer_secs.unwrap_or(0.0),
+                    d.heal_secs,
+                );
+                self.dust = Some(d);
+                self.view_mode = ViewMode::After;
+                self.rebuild_converted_buffers();
+                self.refresh_texture(ctx);
+            }
+            Ok(Event::Rehealed {
+                mask,
+                healed_rgb,
+                kept_components,
+                found_components,
+                heal_stats,
+                heal_secs,
+            }) => {
+                if let Some(d) = &mut self.dust {
+                    d.mask = mask;
+                    d.healed_rgb = healed_rgb;
+                    d.kept_components = kept_components;
+                    d.found_components = found_components;
+                    d.heal_stats = heal_stats;
+                    d.heal_secs = heal_secs;
+                }
+                self.status = format!(
+                    "Re-healed {}/{} regions ({} px) in {:.2}s",
+                    kept_components, found_components, heal_stats.healed_pixels, heal_secs
+                );
+                self.rebuild_converted_buffers();
+                self.refresh_texture(ctx);
+            }
+            Ok(Event::Saved(msg)) | Ok(Event::BatchDone(msg)) => {
+                self.status = msg;
+            }
+            Err(e) => {
+                self.status = format!("{e:#}");
+                self.error = true;
+            }
+        }
+    }
+
+    fn draw_controls(&mut self, ui: &mut egui::Ui) {
+        let busy = self.work.is_some();
+
+        ui.label(RichText::new("film-dedust").size(18.0).strong());
+        ui.label(RichText::new("AI Film Dust Removal & Negative Converter").color(MUTED).size(12.0));
+        ui.add_space(10.0);
+
+        // --- File section ---
+        ui.add_enabled_ui(!busy, |ui| {
+            ui.horizontal(|ui| {
+                if ui
+                    .add_sized([ui.available_width() * 0.56, 32.0], egui::Button::new("Open scan…"))
+                    .clicked()
+                    && let Some(path) = rfd::FileDialog::new()
+                        .set_title("Open 16-bit linear negative scan")
+                        .add_filter("Linear negative scans", &["tif", "tiff", "dng"])
+                        .pick_file()
+                {
+                    self.load_file(path);
+                }
+                if ui
+                    .add_sized([ui.available_width(), 32.0], egui::Button::new("Batch folder…"))
+                    .clicked()
+                    && let Some(in_dir) = rfd::FileDialog::new()
+                        .set_title("Select folder of negative scans")
+                        .pick_folder()
+                    && let Some(out_dir) = rfd::FileDialog::new()
+                        .set_title("Select output folder for converted positives")
+                        .pick_folder()
+                {
+                    self.run_batch(in_dir, out_dir);
+                }
+            });
+            ui.add_space(4.0);
+            ui.checkbox(&mut self.assume_linear, "Assume linear negative")
+                .on_hover_text("Allow non-SilverFast 16-bit linear TIFFs (RAWmakase Scanner, VueScan, camera scans).");
+        });
+
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(6.0);
+
+        // --- AI Dust Removal section ---
+        ui.label(RichText::new("AI Dust Removal").strong());
+        ui.add_space(4.0);
+        ui.add_enabled_ui(!busy, |ui| {
+            let model_label = self
+                .model_dir
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map(|n| format!("Model pack: {}", n.to_string_lossy()))
+                .unwrap_or_else(|| "Choose model pack folder…".into());
+            if ui
+                .link(model_label)
+                .on_hover_text(
+                    self.model_dir
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default(),
+                )
+                .clicked()
+                && let Some(dir) = rfd::FileDialog::new()
+                    .set_title("Choose film-dust model pack folder (containing dust-model.json)")
+                    .pick_folder()
+            {
+                self.model_dir = Some(dir);
+            }
+
+            ui.add_space(6.0);
+            let (thr, mc) = mask_contrast::operating_point(self.sensitivity);
+            ui.horizontal(|ui| {
+                ui.label("Sensitivity");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{:.0} (p≥{thr:.2}, c≥{mc:.1})",
+                            self.sensitivity
+                        ))
+                        .color(MUTED)
+                        .size(11.0),
+                    );
+                });
+            });
+            let sens_r = ui.add(
+                egui::Slider::new(&mut self.sensitivity, 0.0..=100.0)
+                    .show_value(false)
+                    .step_by(1.0),
+            );
+            let filt_r = ui
+                .checkbox(&mut self.use_contrast_filter, "Mask-aware contrast filter")
+                .on_hover_text("Excludes detected dust + 2 px halo when estimating local grain, keeping large dust blobs intact.");
+
+            ui.horizontal(|ui| {
+                ui.label("Halo dilation");
+                ui.add(egui::Slider::new(&mut self.dilate, 0..=5).suffix(" px"));
+            });
+
+            if (sens_r.drag_stopped() || filt_r.changed()) && self.dust.is_some() {
+                self.run_reheal();
+            }
+
+            ui.add_space(8.0);
+            let can_detect = self.scan.is_some() && self.model_dir.is_some();
+            ui.add_enabled_ui(can_detect, |ui| {
+                let cta_label = if self.dust.is_some() {
+                    "Re-detect dust"
+                } else {
+                    "Detect & heal dust"
+                };
+                if ui
+                    .add_sized(
+                        [ui.available_width(), 38.0],
+                        egui::Button::new(RichText::new(cta_label).color(Color32::BLACK).strong())
+                            .fill(ACCENT),
+                    )
+                    .clicked()
+                {
+                    self.run_detect();
+                }
+                if self.dust.is_some() {
+                    ui.add_space(4.0);
+                    if ui
+                        .add_sized([ui.available_width(), 30.0], egui::Button::new("Apply sensitivity / dilation"))
+                        .on_hover_text("Instant re-filter & re-heal from cached confidence map (no ONNX re-run).")
+                        .clicked()
+                    {
+                        self.run_reheal();
+                    }
+                }
+            });
+
+            if let Some(d) = &self.dust {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!(
+                        "{}/{} kept · {} healed ({} donor) · {} px",
+                        d.kept_components,
+                        d.found_components,
+                        d.heal_stats.regions,
+                        d.heal_stats.donor_pieces,
+                        d.heal_stats.healed_pixels
+                    ))
+                    .color(MUTED)
+                    .size(11.5),
+                );
+            }
+        });
+
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(6.0);
+
+        // --- Negative Conversion section ---
+        ui.label(RichText::new("Negative Conversion").strong());
+        ui.add_space(4.0);
+        let mut conv_changed = false;
+        conv_changed |= ui.checkbox(&mut self.invert, "Invert negative").changed();
+        ui.add_enabled_ui(self.invert, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Film");
+                conv_changed |= ui
+                    .selectable_value(&mut self.film_mode, negative::FilmMode::Auto, "Auto")
+                    .changed();
+                conv_changed |= ui
+                    .selectable_value(&mut self.film_mode, negative::FilmMode::Color, "Color")
+                    .changed();
+                conv_changed |= ui
+                    .selectable_value(&mut self.film_mode, negative::FilmMode::BlackWhite, "B&W")
+                    .changed();
+            });
+            conv_changed |= ui
+                .add(
+                    egui::Slider::new(&mut self.exposure, -2.0..=2.0)
+                        .text("Exposure")
+                        .suffix(" EV"),
+                )
+                .changed();
+            conv_changed |= ui
+                .add(egui::Slider::new(&mut self.contrast, 0.5..=1.8).text("Contrast"))
+                .changed();
+        });
+        if conv_changed && self.scan.is_some() {
+            self.rebuild_converted_buffers();
+        }
+
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(6.0);
+
+        // --- Export section ---
+        ui.label(RichText::new("Export").strong());
+        ui.add_space(4.0);
+        ui.add_enabled_ui(!busy && self.scan.is_some(), |ui| {
+            let default_stem = self
+                .scan
+                .as_ref()
+                .and_then(|s| s.path.file_stem())
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "scan".into());
+            if ui
+                .add_sized([ui.available_width(), 34.0], egui::Button::new("Save positive (JPG / PNG / TIF)…"))
+                .clicked()
+                && let Some(dest) = rfd::FileDialog::new()
+                    .set_title("Save converted positive")
+                    .set_file_name(format!("{default_stem}-dedust.jpg"))
+                    .add_filter("JPEG", &["jpg", "jpeg"])
+                    .add_filter("PNG", &["png"])
+                    .add_filter("16-bit TIFF", &["tif", "tiff"])
+                    .save_file()
+            {
+                self.save_positive(dest);
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add_sized([ui.available_width() * 0.58, 28.0], egui::Button::new("Save healed neg…"))
+                    .on_hover_text("Write healed 16-bit linear negative TIFF (un-inverted).")
+                    .clicked()
+                    && let Some(dest) = rfd::FileDialog::new()
+                        .set_title("Save healed 16-bit linear negative")
+                        .set_file_name(format!("{default_stem}-healed-neg.tif"))
+                        .add_filter("16-bit TIFF", &["tif", "tiff"])
+                        .save_file()
+                {
+                    self.save_healed_negative(dest);
+                }
+                ui.add_enabled_ui(self.dust.is_some(), |ui| {
+                    if ui
+                        .add_sized([ui.available_width(), 28.0], egui::Button::new("Save mask…"))
+                        .clicked()
+                        && let Some(dest) = rfd::FileDialog::new()
+                            .set_title("Save binary dust mask")
+                            .set_file_name(format!("{default_stem}-mask.png"))
+                            .add_filter("PNG", &["png"])
+                            .save_file()
+                    {
+                        self.save_mask(dest);
+                    }
+                });
+            });
+        });
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_work(ctx);
+
+        // Handle drag-and-drop of TIFF / DNG files onto the window.
+        let dropped: Option<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .find_map(|f| f.path.clone())
+        });
+        if let Some(path) = dropped
+            && self.work.is_none()
+        {
+            self.load_file(path);
+        }
+
+        // Escape cancels active inference / batch job.
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape))
+            && let Some(w) = &self.work
+        {
+            w.progress.cancel.store(true, Ordering::Relaxed);
+        }
+
+        if self.preview_dirty {
+            self.refresh_texture(ctx);
+        }
+
+        // --- Bottom status bar (matching rawmakase-scanner) ---
+        egui::TopBottomPanel::bottom("status")
+            .resizable(false)
+            .frame(egui::Frame::new().inner_margin(14).fill(STATUS_BG))
+            .show(ctx, |ui| {
+                if let Some(work) = &self.work {
+                    let pct = work.progress.percent();
+                    let done = work.progress.done.load(Ordering::Relaxed);
+                    let total = work.progress.total.load(Ordering::Relaxed);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let stopping = work.progress.cancel.load(Ordering::Relaxed);
+                        let label = if stopping { "Cancelling…" } else { "Cancel" };
+                        let btn = egui::Button::new(RichText::new(label).strong().color(Color32::BLACK))
+                            .fill(ACCENT)
+                            .min_size(vec2(96.0, 30.0));
+                        if ui.add_enabled(!stopping, btn).clicked() {
+                            work.progress.cancel.store(true, Ordering::Relaxed);
+                        }
+                        ui.allocate_ui_with_layout(
+                            vec2(ui.available_width(), 30.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.spinner();
+                                if total > 0 {
+                                    ui.label(format!("{} · {done}/{total} ({pct}%)", work.label));
+                                } else {
+                                    ui.label(&work.label);
+                                }
+                            },
+                        );
+                    });
+                } else {
+                    ui.colored_label(
+                        if self.error { ACCENT } else { Color32::LIGHT_GRAY },
+                        &self.status,
+                    );
+                }
+            });
+
+        // --- Right controls panel (matching rawmakase-scanner) ---
+        egui::SidePanel::right("controls")
+            .resizable(false)
+            .exact_width(296.0)
+            .frame(egui::Frame::new().inner_margin(18).fill(PANEL_BG))
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| self.draw_controls(ui));
+            });
+
+        // --- Central preview canvas ---
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().inner_margin(18).fill(CANVAS_BG))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Preview").size(16.0).strong());
+                    if let Some(scan) = &self.scan {
+                        let name = scan.path.file_name().unwrap_or_default().to_string_lossy();
+                        ui.label(
+                            RichText::new(format!("{name} · {}×{}", scan.w, scan.h))
+                                .color(MUTED),
+                        );
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let prev_view = self.view_mode;
+                        ui.selectable_value(&mut self.view_mode, ViewMode::Overlay, "Overlay");
+                        ui.selectable_value(&mut self.view_mode, ViewMode::Split, "Split");
+                        ui.selectable_value(&mut self.view_mode, ViewMode::Before, "Before");
+                        ui.selectable_value(&mut self.view_mode, ViewMode::After, "After");
+                        if self.view_mode != prev_view {
+                            self.preview_dirty = true;
+                        }
+                        ui.separator();
+                        let prev_zoom = self.zoom;
+                        ui.selectable_value(&mut self.zoom, ZoomMode::TwoX, "200%");
+                        ui.selectable_value(&mut self.zoom, ZoomMode::OneToOne, "100%");
+                        ui.selectable_value(&mut self.zoom, ZoomMode::Fit, "Fit");
+                        if self.zoom != prev_zoom && self.zoom == ZoomMode::Fit {
+                            self.pan = Vec2::ZERO;
+                        }
+                    });
+                });
+
+                ui.add_space(10.0);
+                let avail = ui.available_rect_before_wrap();
+                if let Some(texture) = &self.texture {
+                    let dims = texture.size_vec2();
+                    let fit_scale = (avail.size() / dims).min_elem();
+                    let scale = match self.zoom {
+                        ZoomMode::Fit => fit_scale,
+                        ZoomMode::OneToOne => 1.0,
+                        ZoomMode::TwoX => 2.0,
+                    };
+                    let drawn = dims * scale;
+                    let response = ui.allocate_rect(avail, Sense::click_and_drag());
+
+                    if self.view_mode == ViewMode::Split && response.dragged() {
+                        if let Some(pos) = response.interact_pointer_pos() {
+                            let img_left = avail.center().x + self.pan.x - drawn.x * 0.5;
+                            let frac = ((pos.x - img_left) / drawn.x).clamp(0.05, 0.95);
+                            if (frac - self.split_pos).abs() > 0.002 {
+                                self.split_pos = frac;
+                                self.preview_dirty = true;
+                            }
+                        }
+                    } else if response.dragged() && self.zoom != ZoomMode::Fit {
+                        self.pan += response.drag_delta();
+                    }
+
+                    let img_rect = Rect::from_center_size(avail.center() + self.pan, drawn);
+                    let painter = ui.painter_at(avail);
+                    painter.image(
+                        texture.id(),
+                        img_rect,
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                    if self.view_mode == ViewMode::Split {
+                        let sx = img_rect.left() + img_rect.width() * self.split_pos;
+                        painter.line_segment(
+                            [Pos2::new(sx, img_rect.top()), Pos2::new(sx, img_rect.bottom())],
+                            Stroke::new(2.0_f32, ACCENT),
+                        );
+                    }
+                } else {
+                    let painter = ui.painter();
+                    let size = (avail.width() / 1.5).min(avail.height()) * 0.80;
+                    let outline =
+                        Rect::from_center_size(avail.center(), vec2(size * 1.5, size));
+                    painter.rect_stroke(
+                        outline,
+                        6.0,
+                        Stroke::new(1.0_f32, Color32::from_gray(66)),
+                        egui::StrokeKind::Inside,
+                    );
+                    painter.text(
+                        avail.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "Drop a 16-bit linear negative scan (TIFF / DNG) here\nor click \"Open scan…\" in the sidebar",
+                        egui::FontId::proportional(15.0),
+                        MUTED,
+                    );
+                }
+            });
+
+        if self.work.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(80));
+        }
+    }
+}
+
+fn preview_size(w: usize, h: usize) -> (usize, usize) {
+    let long = w.max(h);
+    if long <= PREVIEW_MAX_EDGE {
+        return (w, h);
+    }
+    let scale = PREVIEW_MAX_EDGE as f32 / long as f32;
+    (
+        ((w as f32) * scale).round().max(1.0) as usize,
+        ((h as f32) * scale).round().max(1.0) as usize,
+    )
+}
+
+fn downsample_rgb(src: &[[f32; 3]], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<[f32; 3]> {
+    if sw == dw && sh == dh {
+        return src.to_vec();
+    }
+    let mut out = vec![[0.0f32; 3]; dw * dh];
+    for dy in 0..dh {
+        let sy0 = dy * sh / dh;
+        let sy1 = ((dy + 1) * sh / dh).max(sy0 + 1).min(sh);
+        for dx in 0..dw {
+            let sx0 = dx * sw / dw;
+            let sx1 = ((dx + 1) * sw / dw).max(sx0 + 1).min(sw);
+            let mut acc = [0.0f32; 3];
+            let mut cnt = 0.0f32;
+            for sy in sy0..sy1 {
+                let row = sy * sw;
+                for sx in sx0..sx1 {
+                    let p = src[row + sx];
+                    acc[0] += p[0];
+                    acc[1] += p[1];
+                    acc[2] += p[2];
+                    cnt += 1.0;
+                }
+            }
+            let inv = 1.0 / cnt.max(1.0);
+            out[dy * dw + dx] = [acc[0] * inv, acc[1] * inv, acc[2] * inv];
+        }
+    }
+    out
+}
+
+fn downsample_mask(src: &[bool], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<bool> {
+    if sw == dw && sh == dh {
+        return src.to_vec();
+    }
+    let mut out = vec![false; dw * dh];
+    for dy in 0..dh {
+        let sy0 = dy * sh / dh;
+        let sy1 = ((dy + 1) * sh / dh).max(sy0 + 1).min(sh);
+        for dx in 0..dw {
+            let sx0 = dx * sw / dw;
+            let sx1 = ((dx + 1) * sw / dw).max(sx0 + 1).min(sw);
+            let mut hit = false;
+            'outer: for sy in sy0..sy1 {
+                let row = sy * sw;
+                for sx in sx0..sx1 {
+                    if src[row + sx] {
+                        hit = true;
+                        break 'outer;
+                    }
+                }
+            }
+            out[dy * dw + dx] = hit;
+        }
+    }
+    out
+}
+
+#[inline]
+fn push_rgba(dst: &mut Vec<u8>, p: [f32; 3]) {
+    dst.push((p[0].clamp(0.0, 1.0) * 255.0).round() as u8);
+    dst.push((p[1].clamp(0.0, 1.0) * 255.0).round() as u8);
+    dst.push((p[2].clamp(0.0, 1.0) * 255.0).round() as u8);
+    dst.push(255);
+}
+
+fn main() -> eframe::Result {
+    let initial = std::env::args_os().nth(1).map(PathBuf::from);
+    let viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1120.0, 720.0])
+        .with_min_inner_size([820.0, 580.0])
+        .with_drag_and_drop(true);
+    eframe::run_native(
+        "film-dedust",
+        eframe::NativeOptions {
+            viewport,
+            ..Default::default()
+        },
+        Box::new(move |cc| {
+            cc.egui_ctx.set_visuals(egui::Visuals::dark());
+            Ok(Box::new(App::new(initial)))
+        }),
+    )
+}
