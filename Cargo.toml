@@ -1,6 +1,6 @@
 [package]
 name = "film-dedust"
-version = "0.3.3"
+version = "0.3.4"
 edition = "2024"
 rust-version = "1.93"
 description = "Standalone film negative AI dust removal and log-density negative-to-positive converter in Rust (CLI + desktop GUI)"
@@ -22,6 +22,8 @@ path = "src/bin/film-dedust-gui.rs"
 
 [dependencies]
 anyhow = "1"
+half = "2.7"
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic"] }
 clap = { version = "4", features = ["derive"] }
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
 film-dust = { git = "https://github.com/gradusnikov/film-dust.git", tag = "v0.8.0" }

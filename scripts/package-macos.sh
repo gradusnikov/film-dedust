@@ -27,6 +27,15 @@ cp -X "$model/"{dust-model.json,model.onnx,SHA256SUMS} "$pack/"
 cc800dc64b43312a8f31e89368c708805136e2b28443da5add10ab5d4a4581d2  model.onnx
 CHECKSUMS
 )
+# Pin the shared refiner so subsequent builds use the same weights.
+grouped=${3:-}
+if [[ -z "$grouped" ]]; then
+    grouped="$work/grouped-v1.zip"
+    curl -fsSL --retry 3 https://github.com/gradusnikov/film-dedust/releases/download/v0.3.4/grouped-v1.zip -o "$grouped"
+fi
+echo "6c69be01d932d54099a6a2336e6d6bd281778c5ed7cf09c2bbe49b5a37dddc9b  $grouped" | shasum -a 256 -c -
+unzip -q "$grouped" -d "$resources/models"
+(cd "$resources/models/grouped-v1" && shasum -a 256 -c SHA256SUMS)
 # Both binaries look up models relative to current_exe(). On macOS that
 # preserves a CLI symlink's location, so launch the in-bundle path directly.
 ln -s ../Resources/models "$bin/models"
@@ -109,7 +118,7 @@ with open(sys.argv[1], "wb") as out:
         out.write(struct.pack("<512H", *[3000 if (x-256)**2 + (y-256)**2 < 25
                                          else 16000 + 60*x for x in range(side)]))
 PY
-env -u FILM_DUST_ORT_LIB -u RAWMAKASE_ORT_LIB "$cli" --assume-linear-negative \
+env -u FILM_DUST_ORT_LIB -u RAWMAKASE_ORT_LIB "$cli" --assume-linear-negative --refiner balanced \
     --out "$work/test.jpg" --mask-out "$work/mask.png" "$work/test scan.tif"
 test -s "$work/test.jpg"
 test -s "$work/mask.png"

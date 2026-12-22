@@ -6,8 +6,8 @@
 use anyhow::{Context, Result};
 use eframe::egui::{self, Color32, ColorImage, Pos2, Rect, RichText, Sense, Stroke, Vec2, vec2};
 use film_dedust::{
-    default_model_dir, feedback, heal, mask_contrast, negative, raw_scan, write_linear_u16_tiff,
-    write_mask_png, write_positive,
+    default_model_dir, feedback, heal, mask_contrast, negative, raw_scan, refiner,
+    write_linear_u16_tiff, write_mask_png, write_positive,
 };
 use film_dust::{DustModel, Pack, intensity, runtime, tiler};
 use std::path::PathBuf;
@@ -112,6 +112,7 @@ struct Work {
 
 struct App {
     model_dir: Option<PathBuf>,
+    refiner: refiner::Mode,
     assume_linear: bool,
     sensitivity: f32,
     use_contrast_filter: bool,
@@ -151,10 +152,14 @@ impl App {
         let model_dir = default_model_dir();
         let status = match &model_dir {
             Some(d) => format!("Ready · model pack: {}", d.display()),
-            None => "Open a 16-bit linear negative scan (TIFF/DNG) and select a film-dust model pack.".into(),
+            None => {
+                "Open a 16-bit linear negative scan (TIFF/DNG) and select a film-dust model pack."
+                    .into()
+            }
         };
         let mut app = Self {
             model_dir,
+            refiner: refiner::Mode::Off,
             assume_linear: true,
             sensitivity: 50.0,
             use_contrast_filter: true,
@@ -224,6 +229,8 @@ impl App {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
         self.start(format!("Loading {name}"), move |_| {
+            // Resolve relative launch arguments before a save dialog can change the working directory.
+            let path = std::path::absolute(path).context("resolving the scan path")?;
             let scan = raw_scan::read_scan(&path, assume)?;
             Ok(Event::Loaded(LoadedScan {
                 path,
@@ -253,17 +260,20 @@ impl App {
         let sensitivity = self.sensitivity;
         let use_filter = self.use_contrast_filter;
         let dilate = self.dilate;
+        let mode = self.refiner;
 
         self.start("Detecting & healing dust".into(), move |progress| {
             let t_inf = Instant::now();
             let pack = Pack::open(&model_dir)
                 .with_context(|| format!("opening model pack {}", model_dir.display()))?;
-            let detection = feedback::Detection {
+            let mut detection = feedback::Detection {
                 model_pack: pack.contract.id.clone(),
                 manifest_sha256: pack.digest.clone(),
                 sensitivity,
                 contrast_filter: use_filter,
                 dilation: dilate,
+                refiner: mode,
+                protected: 0,
             };
             let rt_cands = runtime::process_candidates(None);
             let mut model =
@@ -296,15 +306,14 @@ impl App {
 
             let t_heal = Instant::now();
             let (thr, mc) = mask_contrast::operating_point(sensitivity);
-            let filtered = mask_contrast::filter_detections(
-                &conf,
-                &luma,
-                w,
-                h,
-                thr,
-                use_filter.then_some(mc),
-            );
-            let dilated = Arc::new(mask_contrast::dilate_mask(&filtered.mask, w, h, dilate));
+            let filtered =
+                mask_contrast::filter_detections(&conf, &luma, w, h, thr, use_filter.then_some(mc));
+            let mut dilated = mask_contrast::dilate_mask(&filtered.mask, w, h, dilate);
+            if let Some(mut stage) = mode.load_for(&detection.model_pack, None, &rt_cands, None)? {
+                detection.protected =
+                    stage.apply(mode, &samples, (w, h), &mut dilated, Some(&progress.cancel))?;
+            }
+            let dilated = Arc::new(dilated);
             let mut healed = (*raw_rgb).clone();
             let heal_stats = heal::heal_rgb(&mut healed, &dilated, w, h);
             let heal_secs = t_heal.elapsed().as_secs_f32();
@@ -331,6 +340,7 @@ impl App {
             return;
         };
         let conf = dust.confidence.clone();
+        let samples = scan.samples.clone();
         let luma = scan.luma.clone();
         let raw_rgb = scan.raw_rgb.clone();
         let user_edit = dust.user_edit.clone();
@@ -339,25 +349,32 @@ impl App {
         let sensitivity = self.sensitivity;
         let use_filter = self.use_contrast_filter;
         let dilate = self.dilate;
+        let mode = self.refiner;
 
-        let detection = feedback::Detection {
+        let mut detection = feedback::Detection {
             sensitivity,
             contrast_filter: use_filter,
             dilation: dilate,
+            refiner: mode,
+            protected: 0,
             ..dust.detection.clone()
         };
-        self.start("Re-filtering & healing".into(), move |_| {
+        self.start("Re-filtering & healing".into(), move |progress| {
             let t0 = Instant::now();
             let (thr, mc) = mask_contrast::operating_point(sensitivity);
-            let filtered = mask_contrast::filter_detections(
-                &conf,
-                &luma,
-                w,
-                h,
-                thr,
-                use_filter.then_some(mc),
-            );
-            let base_dilated = Arc::new(mask_contrast::dilate_mask(&filtered.mask, w, h, dilate));
+            let filtered =
+                mask_contrast::filter_detections(&conf, &luma, w, h, thr, use_filter.then_some(mc));
+            let mut refined = mask_contrast::dilate_mask(&filtered.mask, w, h, dilate);
+            if let Some(mut stage) = mode.load_for(
+                &detection.model_pack,
+                None,
+                &runtime::process_candidates(None),
+                None,
+            )? {
+                detection.protected =
+                    stage.apply(mode, &samples, (w, h), &mut refined, Some(&progress.cancel))?;
+            }
+            let base_dilated = Arc::new(refined);
             let effective = Arc::new(combine_mask(&base_dilated, &user_edit));
             let mut healed = (*raw_rgb).clone();
             let heal_stats = heal::heal_rgb(&mut healed, &effective, w, h);
@@ -415,7 +432,9 @@ impl App {
             let counts = feedback::save(&dest, &source, &detection, &base_mask, &user_edit, w, h)?;
             Ok(Event::Saved(format!(
                 "Saved original mask, corrected mask and strokes to {} (−{} FP px, +{} FN px)",
-                dest.display(), counts.erased, counts.added
+                dest.display(),
+                counts.erased,
+                counts.added
             )))
         });
     }
@@ -448,7 +467,8 @@ impl App {
                     let ddx = x as f32 - cx;
                     if ddx * ddx + ddy * ddy <= r2 {
                         let i = row + x;
-                        dust.counts.update(dust.base_mask[i], dust.user_edit[i], edit_val);
+                        dust.counts
+                            .update(dust.base_mask[i], dust.user_edit[i], edit_val);
                         dust.user_edit[i] = edit_val;
                         mask_mut[i] = feedback::corrected(dust.base_mask[i], edit_val);
                     }
@@ -495,7 +515,10 @@ impl App {
         let gray = scan.channels == 1;
         self.start(format!("Saving {}", dest.display()), move |_| {
             write_linear_u16_tiff(&dest, &rgb, w, h, gray)?;
-            Ok(Event::Saved(format!("Saved healed negative {}", dest.display())))
+            Ok(Event::Saved(format!(
+                "Saved healed negative {}",
+                dest.display()
+            )))
         });
     }
 
@@ -521,6 +544,7 @@ impl App {
         let sensitivity = self.sensitivity;
         let use_filter = self.use_contrast_filter;
         let dilate = self.dilate;
+        let mode = self.refiner;
         let invert = self.invert;
         let opts = self.convert_opts();
 
@@ -531,11 +555,15 @@ impl App {
                 .collect();
             files.sort();
             if files.is_empty() {
-                anyhow::bail!("No supported TIFF / DNG / RAW scans found in {}", in_dir.display());
+                anyhow::bail!(
+                    "No supported TIFF / DNG / RAW scans found in {}",
+                    in_dir.display()
+                );
             }
             std::fs::create_dir_all(&out_dir)?;
             let pack = Pack::open(&model_dir)?;
             let rt_cands = runtime::process_candidates(None);
+            let mut stage = mode.load_for(&pack.contract.id, None, &rt_cands, None)?;
             let mut model = DustModel::load(pack, &rt_cands, None)?;
             let in_ch = model.pack().contract.input.channels;
             let tiling = model.pack().contract.tiling;
@@ -577,7 +605,16 @@ impl App {
                     thr,
                     use_filter.then_some(mc),
                 );
-                let dilated = mask_contrast::dilate_mask(&filtered.mask, w, h, dilate);
+                let mut dilated = mask_contrast::dilate_mask(&filtered.mask, w, h, dilate);
+                if let Some(stage) = &mut stage {
+                    stage.apply(
+                        mode,
+                        &scan.samples,
+                        (w, h),
+                        &mut dilated,
+                        Some(&progress.cancel),
+                    )?;
+                }
                 heal::heal_rgb(&mut rgb, &dilated, w, h);
 
                 let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("scan");
@@ -622,19 +659,66 @@ impl App {
         self.before_pos = Some(if self.invert {
             negative::invert_negative(&raw_ds, pw, ph, opts).0
         } else {
-            raw_ds.iter().map(|p| p.map(|v| v.powf(1.0 / 2.2))).collect()
+            raw_ds
+                .iter()
+                .map(|p| p.map(|v| v.powf(1.0 / 2.2)))
+                .collect()
         });
         if let Some(dust) = &self.dust {
             let heal_ds = downsample_rgb(&dust.healed_rgb, scan.w, scan.h, pw, ph);
             self.after_pos = Some(if self.invert {
                 negative::invert_negative(&heal_ds, pw, ph, opts).0
             } else {
-                heal_ds.iter().map(|p| p.map(|v| v.powf(1.0 / 2.2))).collect()
+                heal_ds
+                    .iter()
+                    .map(|p| p.map(|v| v.powf(1.0 / 2.2)))
+                    .collect()
             });
         } else {
             self.after_pos = None;
         }
         self.preview_dirty = true;
+    }
+
+    fn handle_shortcut(&mut self, key: egui::Key) {
+        use egui::Key;
+        let previous = self.view_mode;
+        match key {
+            Key::Num1 => self.view_mode = ViewMode::After,
+            Key::Num2 => self.view_mode = ViewMode::Before,
+            Key::Num3 => self.view_mode = ViewMode::Overlay,
+            Key::Q => {
+                self.zoom = ZoomMode::Fit;
+                self.pan = Vec2::ZERO;
+            }
+            Key::W => self.zoom = ZoomMode::OneToOne,
+            Key::E => self.zoom = ZoomMode::TwoX,
+            _ if self.work.is_some() => return,
+            Key::B => {
+                self.mask_tool = if self.mask_tool == MaskTool::PickBase {
+                    MaskTool::Pan
+                } else {
+                    MaskTool::PickBase
+                };
+            }
+            Key::V => self.mask_tool = MaskTool::Pan,
+            Key::A | Key::X if self.dust.is_some() => {
+                self.mask_tool = if key == Key::A {
+                    MaskTool::Add
+                } else {
+                    MaskTool::Erase
+                };
+                self.view_mode = ViewMode::Overlay;
+            }
+            Key::OpenBracket if self.dust.is_some() => {
+                self.brush_radius = (self.brush_radius * 0.8).clamp(4.0, 160.0);
+            }
+            Key::CloseBracket if self.dust.is_some() => {
+                self.brush_radius = (self.brush_radius * 1.25).clamp(4.0, 160.0);
+            }
+            _ => return,
+        }
+        self.preview_dirty |= self.view_mode != previous;
     }
 
     fn refresh_texture(&mut self, ctx: &egui::Context) {
@@ -713,7 +797,12 @@ impl App {
         self.work = None;
         match result {
             Ok(Event::Loaded(scan)) => {
-                let name = scan.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                let name = scan
+                    .path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
                 self.status = format!(
                     "Loaded {name} · {} × {} ({} ch)",
                     scan.w, scan.h, scan.channels
@@ -778,6 +867,9 @@ impl App {
                 self.status = msg;
             }
             Err(e) => {
+                if let Some(d) = &self.dust {
+                    self.refiner = d.detection.refiner;
+                }
                 self.status = format!("{e:#}");
                 self.error = true;
             }
@@ -788,7 +880,11 @@ impl App {
         let busy = self.work.is_some();
 
         ui.label(RichText::new("film-dedust").size(18.0).strong());
-        ui.label(RichText::new("AI Film Dust Removal & Negative Converter").color(MUTED).size(12.0));
+        ui.label(
+            RichText::new("AI Film Dust Removal & Negative Converter")
+                .color(MUTED)
+                .size(12.0),
+        );
         ui.add_space(10.0);
 
         // --- File section ---
@@ -853,6 +949,19 @@ impl App {
             }
 
             ui.add_space(6.0);
+            let previous = self.refiner;
+            ui.label("Highlight protection");
+            egui::ComboBox::from_id_salt("grouped-refiner")
+                .selected_text(self.refiner.label())
+                .width(ui.available_width())
+                .show_ui(ui, |ui| {
+                    for mode in [refiner::Mode::Off, refiner::Mode::Balanced, refiner::Mode::Conservative] {
+                        ui.selectable_value(&mut self.refiner, mode, mode.label());
+                    }
+                }).response.on_hover_text("Experimental with v8. Balanced keeps more reflections and can leave dust. Conservative removes more dust. Off uses the detector alone.");
+            if self.refiner != refiner::Mode::Off {
+                ui.small("Grouped v1 · tuned for sensitivity 50 and halo 2 px");
+            }
             let (thr, mc) = mask_contrast::operating_point(self.sensitivity);
             ui.horizontal(|ui| {
                 ui.label("Sensitivity");
@@ -881,7 +990,7 @@ impl App {
                 ui.add(egui::Slider::new(&mut self.dilate, 0..=5).suffix(" px"));
             });
 
-            if (sens_r.drag_stopped() || filt_r.changed()) && self.dust.is_some() {
+            if (sens_r.drag_stopped() || filt_r.changed() || self.refiner != previous) && self.dust.is_some() {
                 self.run_reheal();
             }
 
@@ -907,7 +1016,7 @@ impl App {
                     ui.add_space(4.0);
                     if ui
                         .add_sized([ui.available_width(), 30.0], egui::Button::new("Apply sensitivity / dilation"))
-                        .on_hover_text("Instant re-filter & re-heal from cached confidence map (no ONNX re-run).")
+                        .on_hover_text("Uses the cached detector output and reruns the selected highlight protection before applying your edits.")
                         .clicked()
                     {
                         self.run_reheal();
@@ -916,6 +1025,9 @@ impl App {
             });
 
             if let Some(d) = &self.dust {
+                if d.detection.refiner != refiner::Mode::Off {
+                    ui.small(format!("{} · {} protected", d.detection.refiner.label(), d.detection.protected));
+                }
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(format!(
@@ -944,7 +1056,7 @@ impl App {
                     let prev_tool = self.mask_tool;
                     ui.selectable_value(&mut self.mask_tool, MaskTool::Pan, "Pan (V)");
                     ui.selectable_value(&mut self.mask_tool, MaskTool::Add, "+ Add (A)");
-                    ui.selectable_value(&mut self.mask_tool, MaskTool::Erase, "− Erase FP (E)");
+                    ui.selectable_value(&mut self.mask_tool, MaskTool::Erase, "− Erase FP (X)");
                     if self.mask_tool != prev_tool
                         && self.mask_tool != MaskTool::Pan
                         && self.view_mode != ViewMode::Overlay
@@ -1134,7 +1246,7 @@ impl App {
             ui.add_enabled_ui(self.dust.is_some(), |ui| {
                 if ui
                     .add_sized([ui.available_width(), 28.0], egui::Button::new("Save training feedback (FP/FN)…"))
-                    .on_hover_text("Saves a full-resolution RGB PNG and JSON. Red holds the original AI mask, green the corrected mask, and blue the last brush action.")
+                    .on_hover_text("Saves a full-resolution RGB PNG and JSON with the full source scan path. Red holds the original AI mask, green the corrected mask, and blue the last brush action.")
                     .clicked()
                     && let Some(dest) = rfd::FileDialog::new()
                         .set_title("Save training feedback mask (FP / FN)")
@@ -1154,19 +1266,15 @@ impl eframe::App for App {
         self.poll_work(ctx);
 
         // Handle drag-and-drop of TIFF / DNG files onto the window.
-        let dropped: Option<PathBuf> = ctx.input(|i| {
-            i.raw
-                .dropped_files
-                .iter()
-                .find_map(|f| f.path.clone())
-        });
+        let dropped: Option<PathBuf> =
+            ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone()));
         if let Some(path) = dropped
             && self.work.is_none()
         {
             self.load_file(path);
         }
 
-        // Escape cancels active inference / batch job (or exits PickBase); V/A/E/B switch tools.
+        // Escape cancels active inference / batch job (or exits PickBase).
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             if let Some(w) = &self.work {
                 w.progress.cancel.store(true, Ordering::Relaxed);
@@ -1174,32 +1282,22 @@ impl eframe::App for App {
                 self.mask_tool = MaskTool::Pan;
             }
         }
-        if self.scan.is_some() && self.work.is_none() {
+        if self.scan.is_some() && !ctx.wants_keyboard_input() {
             ctx.input(|i| {
-                if i.key_pressed(egui::Key::B) {
-                    self.mask_tool = if self.mask_tool == MaskTool::PickBase {
-                        MaskTool::Pan
-                    } else {
-                        MaskTool::PickBase
-                    };
-                } else if i.key_pressed(egui::Key::V) {
-                    self.mask_tool = MaskTool::Pan;
-                } else if self.dust.is_some() && i.key_pressed(egui::Key::A) {
-                    self.mask_tool = MaskTool::Add;
-                    if self.view_mode != ViewMode::Overlay {
-                        self.view_mode = ViewMode::Overlay;
-                        self.preview_dirty = true;
+                for event in &i.events {
+                    if let egui::Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        repeat,
+                        ..
+                    } = event
+                        && modifiers.is_none()
+                        && (!repeat
+                            || matches!(key, egui::Key::OpenBracket | egui::Key::CloseBracket))
+                    {
+                        self.handle_shortcut(*key);
                     }
-                } else if self.dust.is_some() && i.key_pressed(egui::Key::E) {
-                    self.mask_tool = MaskTool::Erase;
-                    if self.view_mode != ViewMode::Overlay {
-                        self.view_mode = ViewMode::Overlay;
-                        self.preview_dirty = true;
-                    }
-                } else if self.dust.is_some() && i.key_pressed(egui::Key::OpenBracket) {
-                    self.brush_radius = (self.brush_radius * 0.8).clamp(4.0, 160.0);
-                } else if self.dust.is_some() && i.key_pressed(egui::Key::CloseBracket) {
-                    self.brush_radius = (self.brush_radius * 1.25).clamp(4.0, 160.0);
                 }
             });
         }
@@ -1220,9 +1318,10 @@ impl eframe::App for App {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let stopping = work.progress.cancel.load(Ordering::Relaxed);
                         let label = if stopping { "Cancelling…" } else { "Cancel" };
-                        let btn = egui::Button::new(RichText::new(label).strong().color(Color32::BLACK))
-                            .fill(ACCENT)
-                            .min_size(vec2(96.0, 30.0));
+                        let btn =
+                            egui::Button::new(RichText::new(label).strong().color(Color32::BLACK))
+                                .fill(ACCENT)
+                                .min_size(vec2(96.0, 30.0));
                         if ui.add_enabled(!stopping, btn).clicked() {
                             work.progress.cancel.store(true, Ordering::Relaxed);
                         }
@@ -1241,7 +1340,11 @@ impl eframe::App for App {
                     });
                 } else {
                     ui.colored_label(
-                        if self.error { ACCENT } else { Color32::LIGHT_GRAY },
+                        if self.error {
+                            ACCENT
+                        } else {
+                            Color32::LIGHT_GRAY
+                        },
                         &self.status,
                     );
                 }
@@ -1271,18 +1374,24 @@ impl eframe::App for App {
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let prev_view = self.view_mode;
-                        ui.selectable_value(&mut self.view_mode, ViewMode::Overlay, "Overlay");
+                        ui.selectable_value(&mut self.view_mode, ViewMode::Overlay, "Overlay")
+                            .on_hover_text("Overlay (3)");
                         ui.selectable_value(&mut self.view_mode, ViewMode::Split, "Split");
-                        ui.selectable_value(&mut self.view_mode, ViewMode::Before, "Before");
-                        ui.selectable_value(&mut self.view_mode, ViewMode::After, "After");
+                        ui.selectable_value(&mut self.view_mode, ViewMode::Before, "Before")
+                            .on_hover_text("Before (2)");
+                        ui.selectable_value(&mut self.view_mode, ViewMode::After, "After")
+                            .on_hover_text("After (1)");
                         if self.view_mode != prev_view {
                             self.preview_dirty = true;
                         }
                         ui.separator();
                         let prev_zoom = self.zoom;
-                        ui.selectable_value(&mut self.zoom, ZoomMode::TwoX, "200%");
-                        ui.selectable_value(&mut self.zoom, ZoomMode::OneToOne, "100%");
-                        ui.selectable_value(&mut self.zoom, ZoomMode::Fit, "Fit");
+                        ui.selectable_value(&mut self.zoom, ZoomMode::TwoX, "200%")
+                            .on_hover_text("200% (E)");
+                        ui.selectable_value(&mut self.zoom, ZoomMode::OneToOne, "100%")
+                            .on_hover_text("100% (W)");
+                        ui.selectable_value(&mut self.zoom, ZoomMode::Fit, "Fit")
+                            .on_hover_text("Fit (Q)");
                         if self.zoom != prev_zoom && self.zoom == ZoomMode::Fit {
                             self.pan = Vec2::ZERO;
                         }
@@ -1554,4 +1663,47 @@ fn main() -> eframe::Result {
             Ok(Box::new(App::new(initial)))
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::Key;
+
+    #[test]
+    fn preview_keys_refresh_the_view_without_changing_zoom() {
+        let mut app = App::new(None);
+        app.zoom = ZoomMode::TwoX;
+        for (key, view) in [
+            (Key::Num2, ViewMode::Before),
+            (Key::Num3, ViewMode::Overlay),
+            (Key::Num1, ViewMode::After),
+        ] {
+            app.preview_dirty = false;
+            app.handle_shortcut(key);
+            assert_eq!(app.view_mode, view);
+            assert!(app.preview_dirty);
+            assert_eq!(app.zoom, ZoomMode::TwoX);
+        }
+    }
+
+    #[test]
+    fn zoom_keys_preserve_view_and_tool_and_fit_recenters() {
+        let mut app = App::new(None);
+        app.view_mode = ViewMode::Before;
+        app.mask_tool = MaskTool::Add;
+        let offset = vec2(20.0, -30.0);
+        app.pan = offset;
+        for (key, zoom) in [(Key::W, ZoomMode::OneToOne), (Key::E, ZoomMode::TwoX)] {
+            app.handle_shortcut(key);
+            assert_eq!(app.zoom, zoom);
+            assert_eq!(app.pan, offset);
+        }
+        app.handle_shortcut(Key::Q);
+        assert_eq!(app.zoom, ZoomMode::Fit);
+        assert_eq!(app.pan, Vec2::ZERO);
+        assert_eq!(app.mask_tool, MaskTool::Add);
+        assert_eq!(app.view_mode, ViewMode::Before);
+        assert!(!app.preview_dirty);
+    }
 }

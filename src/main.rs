@@ -4,8 +4,8 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, ValueEnum};
 use film_dedust::{
-    default_model_dir, heal, mask_contrast, negative, raw_scan,
-    write_linear_u16_tiff, write_mask_png, write_positive, write_side_by_side,
+    default_model_dir, heal, mask_contrast, negative, raw_scan, refiner, write_linear_u16_tiff,
+    write_mask_png, write_positive, write_side_by_side,
 };
 use film_dust::{DustModel, Pack, intensity, runtime, tiler};
 use std::path::{Path, PathBuf};
@@ -38,6 +38,14 @@ struct Cli {
     /// Defaults to `<exe_dir>/models/r35-balanced-v8` when bundled. Older packs are also supported.
     #[arg(short, long)]
     model: Option<PathBuf>,
+
+    /// Optional highlight protection for r35-balanced-v8, after mask dilation.
+    #[arg(long, value_enum, default_value_t=refiner::Mode::Off, conflicts_with="no_dedust")]
+    refiner: refiner::Mode,
+
+    /// Override the grouped-v1 folder beside the bundled model packs.
+    #[arg(long)]
+    refiner_dir: Option<PathBuf>,
 
     /// Path to ONNX Runtime shared library (`libonnxruntime.so` / `.dll` / `.dylib`).
     #[arg(long)]
@@ -131,6 +139,15 @@ fn main() -> Result<()> {
         }
     }
 
+    let mut stage = match model.as_ref() {
+        Some(m) => cli.refiner.load_for(
+            &m.pack().contract.id,
+            cli.refiner_dir.as_deref(),
+            &runtime::process_candidates(cli.runtime.as_deref()),
+            cli.threads,
+        )?,
+        None => None,
+    };
     for input in &cli.inputs {
         let ext = if cli.no_invert { "tif" } else { "jpg" };
         let stem = input
@@ -145,7 +162,7 @@ fn main() -> Result<()> {
                 .unwrap_or_else(|| Path::new("."))
                 .join(format!("{stem}-dedust.{ext}")),
         };
-        process_one(&cli, input, &out_path, model.as_mut())?;
+        process_one(&cli, input, &out_path, model.as_mut(), stage.as_mut())?;
     }
     Ok(())
 }
@@ -155,6 +172,7 @@ fn process_one(
     input: &Path,
     out_path: &Path,
     model: Option<&mut DustModel>,
+    stage: Option<&mut refiner::Refiner>,
 ) -> Result<()> {
     let t_all = Instant::now();
     let scan = raw_scan::read_scan(input, cli.assume_linear_negative)?;
@@ -201,7 +219,14 @@ fn process_one(
             thr,
             if cli.no_filter { None } else { Some(mc) },
         );
-        let dilated = mask_contrast::dilate_mask(&filtered.mask, w, h, cli.dilate);
+        let mut dilated = mask_contrast::dilate_mask(&filtered.mask, w, h, cli.dilate);
+        if let Some(stage) = stage {
+            let protected = stage.apply(cli.refiner, &scan.samples, (w, h), &mut dilated, None)?;
+            eprintln!(
+                "  {} · {protected} components protected",
+                cli.refiner.label()
+            );
+        }
         let dt_flt = t_flt.elapsed().as_secs_f32();
 
         if let Some(ref mp) = cli.mask_out {

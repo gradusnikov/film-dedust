@@ -1150,13 +1150,15 @@ dependencies = [
 
 [[package]]
 name = "film-dedust"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "anyhow",
  "clap",
  "eframe",
  "film-dust",
+ "half",
  "image",
+ "ort",
  "rawler",
  "rayon",
  "rfd",
