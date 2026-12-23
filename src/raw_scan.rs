@@ -152,12 +152,16 @@ fn read_camera_raw(path: &Path) -> Result<LinearScan> {
     }
 
     // Match RAWmakase's camera exposure normalization: scale conservatively exposed
-    // camera RAW scans so the 99.5th percentile film-base luminance sits near 0.85
-    // (capped to [1.0, 8.0] so already-bright scans are never attenuated).
+    // camera RAW scans so the 99.5th percentile film base sits near 0.85 in its
+    // brightest channel (capped to [1.0, 8.0] so already-bright scans are never
+    // attenuated). The brightest channel, not the mean: a colour negative's orange mask
+    // lets through far more red than green or blue, and a gain set by the mean pushed
+    // red past 1.0 over the thinnest film, clipping the shadows' red (6.7% of a Fuji 200
+    // camera scan), which casts every converted dark grey.
     let mut lum_sample: Vec<f32> = rgb
         .iter()
         .step_by(((w * h) / 65_536).max(1))
-        .map(|p| (p[0] + p[1] + p[2]) * (1.0 / 3.0))
+        .map(|p| p[0].max(p[1]).max(p[2]))
         .filter(|&v| v > 1e-4)
         .collect();
     if lum_sample.len() >= 64 {

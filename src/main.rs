@@ -71,7 +71,8 @@ struct Cli {
     #[arg(long)]
     no_dedust: bool,
 
-    /// Skip negative-to-positive inversion (write healed 16-bit linear negative TIFF).
+    /// Skip negative-to-positive inversion (write healed 16-bit linear negative TIFF,
+    /// tagged with a linear sRGB or grey ICC profile for external converters).
     #[arg(long)]
     no_invert: bool,
 

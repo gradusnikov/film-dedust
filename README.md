@@ -121,3 +121,6 @@ Use red = 255 and green = 0 for an erased detection, and red = 0 and green = 255
 - `--dilate <px>` (default `2`): mask dilation before healing to cover soft dust halos.
 - `--film auto|color|bw`, `--exposure <stops>`, `--contrast <float>` (default `1.0`).
 - `--mask-out <PATH>`, `--compare-out <PATH>`, `--no-dedust`, `--no-invert`.
+
+### Healed negatives for other converters
+`--no-invert` (and **Save healed neg…** in the GUI) writes the healed negative as a 16-bit TIFF of its linear samples with an embedded ICC profile: linear sRGB for colour, linear grey for black & white. The profile tells converters such as RAWmakase that the values are linear light; without it they read them as sRGB-encoded and darken the shadows before inverting. A camera RAW is scaled so its brightest channel's film base sits near 0.85, so the orange mask's red never clips. On a Sony A7 camera scan of a ColorChecker on Fuji 200, RAWmakase converted the healed TIFF with greys within 12% of neutral (5% on average), as it converts the original RAW.

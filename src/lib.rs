@@ -1,13 +1,14 @@
 //! Shared library for `film-dedust` CLI and `film-dedust-gui`.
 pub mod feedback;
 pub mod heal;
+pub mod icc;
 pub mod mask_contrast;
 pub mod negative;
 pub mod raw_scan;
 pub mod refiner;
 
 use anyhow::{Context, Result};
-use image::{ImageBuffer, Luma, Rgb};
+use image::{ExtendedColorType, ImageBuffer, ImageEncoder, Luma, Rgb};
 use std::path::{Path, PathBuf};
 
 /// Prefer the bundled r35 pack and fall back to older installations.
@@ -58,6 +59,9 @@ pub fn samples_to_linear_rgb(samples: &[u16], channels: usize) -> Result<Vec<[f3
     }
 }
 
+/// Writes a healed (or untouched) negative as a 16-bit TIFF of its linear samples, with
+/// an ICC profile that says so ([`icc::linear_srgb`], [`icc::linear_gray`] for `gray`):
+/// without one, converters read the samples as sRGB-encoded.
 pub fn write_linear_u16_tiff(
     path: &Path,
     rgb: &[[f32; 3]],
@@ -65,25 +69,30 @@ pub fn write_linear_u16_tiff(
     h: usize,
     gray: bool,
 ) -> Result<()> {
-    if gray {
-        let buf: Vec<u16> = rgb
-            .iter()
-            .map(|p| (p[1].clamp(0.0, 1.0) * 65535.0).round() as u16)
-            .collect();
-        let img = ImageBuffer::<Luma<u16>, Vec<u16>>::from_raw(w as u32, h as u32, buf)
-            .context("building 16-bit grayscale TIFF")?;
-        img.save(path)?;
+    let quantize = |v: f32| (v.clamp(0.0, 1.0) * 65535.0).round() as u16;
+    let (samples, color, profile): (Vec<u16>, _, _) = if gray {
+        (
+            rgb.iter().map(|p| quantize(p[1])).collect(),
+            ExtendedColorType::L16,
+            icc::linear_gray(),
+        )
     } else {
-        let mut buf = Vec::with_capacity(w * h * 3);
-        for p in rgb {
-            for &v in p {
-                buf.push((v.clamp(0.0, 1.0) * 65535.0).round() as u16);
-            }
-        }
-        let img = ImageBuffer::<Rgb<u16>, Vec<u16>>::from_raw(w as u32, h as u32, buf)
-            .context("building 16-bit RGB TIFF")?;
-        img.save(path)?;
-    }
+        (
+            rgb.iter().flat_map(|p| p.map(quantize)).collect(),
+            ExtendedColorType::Rgb16,
+            icc::linear_srgb(),
+        )
+    };
+    let file =
+        std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
+    let mut encoder = image::codecs::tiff::TiffEncoder::new(std::io::BufWriter::new(file));
+    encoder
+        .set_icc_profile(profile)
+        .context("embedding the linear ICC profile")?;
+    let bytes: Vec<u8> = samples.iter().flat_map(|v| v.to_ne_bytes()).collect();
+    encoder
+        .write_image(&bytes, w as u32, h as u32, color)
+        .with_context(|| format!("writing {}", path.display()))?;
     Ok(())
 }
 
@@ -197,6 +206,30 @@ mod tests {
             std::fs::create_dir_all(&path).unwrap();
             std::fs::write(path.join("dust-model.json"), "{}").unwrap();
             assert_eq!(bundled_model_dir(dir), Some(path));
+        }
+    }
+
+    /// A healed negative TIFF keeps its samples and carries the linear profile: sRGB
+    /// primaries for colour, grey for black & white.
+    #[test]
+    fn a_linear_tiff_carries_its_linear_profile() {
+        use image::ImageDecoder;
+        let dir = tempfile::tempdir().unwrap();
+        let rgb = [[0.0, 0.5, 1.0], [0.25, 0.75, 0.125]];
+        for (gray, profile) in [(false, icc::linear_srgb()), (true, icc::linear_gray())] {
+            let path = dir.path().join(format!("healed-{gray}.tif"));
+            write_linear_u16_tiff(&path, &rgb, 2, 1, gray).unwrap();
+            let file = std::io::BufReader::new(std::fs::File::open(&path).unwrap());
+            let mut decoder = image::codecs::tiff::TiffDecoder::new(file).unwrap();
+            assert_eq!(decoder.icc_profile().unwrap(), Some(profile), "gray {gray}");
+            let img = image::open(&path).unwrap();
+            match gray {
+                false => assert_eq!(
+                    img.to_rgb16().into_raw(),
+                    [0, 32768, 65535, 16384, 49151, 8192]
+                ),
+                true => assert_eq!(img.to_luma16().into_raw(), [32768, 49151]),
+            }
         }
     }
 }

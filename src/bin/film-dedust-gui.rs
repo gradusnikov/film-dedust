@@ -1218,7 +1218,7 @@ impl App {
             ui.horizontal(|ui| {
                 if ui
                     .add_sized([ui.available_width() * 0.58, 28.0], egui::Button::new("Save healed neg…"))
-                    .on_hover_text("Write healed 16-bit linear negative TIFF (un-inverted).")
+                    .on_hover_text("Write healed 16-bit linear negative TIFF (un-inverted), tagged linear for converters.")
                     .clicked()
                     && let Some(dest) = rfd::FileDialog::new()
                         .set_title("Save healed 16-bit linear negative")
